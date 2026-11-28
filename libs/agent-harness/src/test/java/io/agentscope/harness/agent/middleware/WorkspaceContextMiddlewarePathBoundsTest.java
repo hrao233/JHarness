@@ -22,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.workspace.LocalFsMode;
@@ -29,6 +31,7 @@ import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -142,5 +145,47 @@ class WorkspaceContextMiddlewarePathBoundsTest {
         assertNotNull(prompt);
         assertTrue(
                 prompt.contains("UNRESTRICTED"), () -> "UNRESTRICTED mode not surfaced: " + prompt);
+    }
+
+    @Test
+    void compositeOverLocalOverlay_preservesProjectAndWorkspaceInsteadOfRemoteStorePrompt(
+            @TempDir Path project, @TempDir Path workspace) {
+        AbstractFilesystem overlay =
+                new LocalFilesystemSpec().project(project).toFilesystem(workspace, null);
+        AbstractFilesystem composite =
+                new CompositeFilesystem(
+                        overlay,
+                        Map.of(
+                                "MEMORY.md", new LocalFilesystem(workspace, true, 4),
+                                "memory/", new LocalFilesystem(workspace.resolve("memory"), true, 4)));
+        WorkspaceManager wm = track(new WorkspaceManager(workspace, composite));
+        WorkspaceContextMiddleware mw = new WorkspaceContextMiddleware(wm);
+
+        String prompt = WorkspacePromptTestSupport.render(mw, null, "BASE\n");
+        assertNotNull(prompt);
+        assertTrue(prompt.contains("Project (the user's source tree"));
+        assertTrue(prompt.contains(project.toAbsolutePath().toString()));
+        assertTrue(prompt.contains("Workspace (your home base"));
+        assertTrue(prompt.contains(workspace.toAbsolutePath().toString()));
+        assertTrue(prompt.contains("Path access policy: ROOTED"));
+        assertTrue(prompt.contains("Local shell:"));
+        assertFalse(prompt.contains("Distributed workspace template root:"));
+        assertFalse(prompt.contains("shared remote store"));
+    }
+
+    @Test
+    void compositeOverPlainLocalDefault_keepsDistributedStorePrompt(@TempDir Path workspace) {
+        AbstractFilesystem composite =
+                new CompositeFilesystem(
+                        new LocalFilesystem(workspace, true, 10),
+                        Map.of("MEMORY.md", new LocalFilesystem(workspace, true, 4)));
+        WorkspaceManager wm = track(new WorkspaceManager(workspace, composite));
+        WorkspaceContextMiddleware mw = new WorkspaceContextMiddleware(wm);
+
+        String prompt = WorkspacePromptTestSupport.render(mw, null, "BASE\n");
+        assertNotNull(prompt);
+        assertTrue(prompt.contains("Distributed workspace template root:"));
+        assertTrue(prompt.contains("shared remote store"));
+        assertFalse(prompt.contains("Project (the user's source tree"));
     }
 }

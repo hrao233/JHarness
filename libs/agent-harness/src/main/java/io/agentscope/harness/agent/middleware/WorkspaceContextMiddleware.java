@@ -375,6 +375,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
             AbstractFilesystem fs,
             boolean artifactDeliveryEnabled) {
         StringBuilder sb = new StringBuilder("## Workspace\n");
+        AbstractFilesystem baseFs = unwrapComposite(fs);
         LocalFilesystemWithShell localUpper = detectLocalUpper(fs);
         Path project = localUpper != null ? localUpper.getShellCwd() : null;
         if (project != null) {
@@ -401,7 +402,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                     .append(". File tools reject absolute paths outside the roots above")
                     .append(mode == LocalFsMode.ROOTED ? " with a security error" : "")
                     .append(".\n");
-            if (fs instanceof ProjectAwareOverlay) {
+            if (baseFs instanceof ProjectAwareOverlay) {
                 sb.append(
                         "File tools write project files (code, configs, etc.) to the project"
                                 + " directory. Workspace metadata paths (memory, sessions, skills,"
@@ -412,7 +413,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                                 + " the project (overlay copy-on-write).\n");
             }
             sb.append("Shell commands start in the project directory.\n");
-        } else if (fs instanceof LocalFilesystemWithShell local) {
+        } else if (baseFs instanceof LocalFilesystemWithShell local) {
             if (local.getShellCwd() != null) {
                 sb.append("Shell working directory on the host: ")
                         .append(local.getShellCwd().toAbsolutePath())
@@ -424,7 +425,8 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                                 "\nShell commands run on the host in the filesystem's per-call"
                                         + " working directory.\n");
             }
-        } else if (fs instanceof AbstractSandboxFilesystem && !(fs instanceof OverlayFilesystem)) {
+        } else if (baseFs instanceof AbstractSandboxFilesystem
+                && !(baseFs instanceof OverlayFilesystem)) {
             sb.append(
                     "File and shell paths follow the configured execution backend; host paths"
                             + " above do not establish its working directory. Use that backend's"
@@ -437,7 +439,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                     sb.append("Sandbox root: ").append(spec.getRoot()).append('\n');
                 }
             }
-            if (fs instanceof RoutedSandboxFilesystem) {
+            if (baseFs instanceof RoutedSandboxFilesystem) {
                 sb.append(
                         "Shell commands use the primary backend; mounted file paths may use"
                                 + " other backends.\n");
@@ -462,7 +464,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                     .append("\n");
             sb.append("Use workspace-relative paths for file operations.\n");
         }
-        if (localUpper != null || fs instanceof LocalFilesystemWithShell) {
+        if (localUpper != null || baseFs instanceof LocalFilesystemWithShell) {
             sb.append("Local shell: ")
                     .append(
                             System.getProperty("os.name").toLowerCase().contains("win")
@@ -471,8 +473,8 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                     .append(" on the host.\n");
         }
         if (artifactDeliveryEnabled
-                && fs instanceof AbstractSandboxFilesystem
-                && !(fs instanceof OverlayFilesystem)) {
+                && baseFs instanceof AbstractSandboxFilesystem
+                && !(baseFs instanceof OverlayFilesystem)) {
             sb.append(
                     "**Artifact Delivery**\n"
                             + "Automatically call deliver_artifact for final deliverables to export"
@@ -486,14 +488,22 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
         return sb.toString();
     }
 
+    private static AbstractFilesystem unwrapComposite(AbstractFilesystem fs) {
+        while (fs instanceof CompositeFilesystem cf) {
+            fs = cf.getDefaultBackend();
+        }
+        return fs;
+    }
+
     /**
-     * Best-effort: returns the upper {@link LocalFilesystemWithShell} when {@code fs} is an
-     * overlay constructed by {@code LocalFilesystemSpec}, otherwise {@code null}. Used to pull
-     * project / mode / policy metadata for the prompt without leaking those into other
-     * filesystem types.
+     * Best-effort: returns the upper {@link LocalFilesystemWithShell} when {@code fs} (or the
+     * default backend of a {@link CompositeFilesystem}) is an overlay constructed by
+     * {@code LocalFilesystemSpec}, otherwise {@code null}. Used to pull project / mode / policy
+     * metadata for the prompt without leaking those into other filesystem types.
      */
     private static LocalFilesystemWithShell detectLocalUpper(AbstractFilesystem fs) {
-        if (fs instanceof OverlayFilesystem ov
+        AbstractFilesystem base = unwrapComposite(fs);
+        if (base instanceof OverlayFilesystem ov
                 && ov.getUpper() instanceof LocalFilesystemWithShell lfs) {
             return lfs;
         }

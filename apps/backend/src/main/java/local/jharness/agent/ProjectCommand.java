@@ -4,6 +4,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.ToolExecutionDetails;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.tool.Tool;
+import io.agentscope.core.tool.ToolEmitter;
 import io.agentscope.core.tool.ToolParam;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -38,6 +39,10 @@ public final class ProjectCommand {
         this.activeRunId = activeRunId;
     }
 
+    ToolResultBlock run(RuntimeContext context, String command) {
+        return run(context, command, null);
+    }
+
     @Tool(name = "run_command", description = """
             Run a non-interactive Windows PowerShell command from the project directory after
             the user approves it. Use for requested builds, tests and Git inspection.
@@ -46,18 +51,24 @@ public final class ProjectCommand {
     public ToolResultBlock run(
             RuntimeContext context,
             @ToolParam(name = "command", description = "Exact PowerShell command to show and run")
-                    String command) {
+                    String command,
+            ToolEmitter emitter) {
         if (command == null || command.isBlank() || command.indexOf(0) >= 0 || command.length() > 8000) {
             return ToolResultBlock.error("请输入 8,000 字符以内的有效 PowerShell 命令。");
         }
         return approval.run("run_command", project.toString(), "", command, "命令未获批准，未执行。",
-                () -> runApproved(context, command));
+                () -> runApproved(context, command, emitter));
     }
 
-    private ToolResultBlock runApproved(RuntimeContext context, String command) {
+    private ToolResultBlock runApproved(RuntimeContext context, String command, ToolEmitter emitter) {
         String run = activeRunId.get();
         if ((run == null || run.isBlank()) && context != null) run = context.getRunId();
-        return execute(context == null || context.getSessionId() == null || run == null ? null : context.getSessionId(), run, UUID.randomUUID().toString(), command);
+        return execute(
+                context == null || context.getSessionId() == null || run == null ? null : context.getSessionId(),
+                run,
+                UUID.randomUUID().toString(),
+                command,
+                emitter);
     }
 
     public static TaskReportStore.CommandEvidence rerun(Path project, TaskReportStore reports,
@@ -65,13 +76,13 @@ public final class ProjectCommand {
         var prior = reports.command(session, run, commandId);
         var executor = new ProjectCommand(project, null, reports, () -> run);
         String id = UUID.randomUUID().toString();
-        executor.execute(session, run, id, prior.command());
+        executor.execute(session, run, id, prior.command(), null);
         var fresh = reports.command(session, run, id);
         reports.rebind(session, run, commandId, fresh);
         return fresh;
     }
 
-    private ToolResultBlock execute(String session, String run, String id, String command) {
+    private ToolResultBlock execute(String session, String run, String id, String command, ToolEmitter emitter) {
         long startedAt = System.currentTimeMillis();
         Receipt receipt = null;
         if (session != null) {
@@ -114,7 +125,10 @@ public final class ProjectCommand {
             }
             process.getOutputStream().close();
             Process started = process;
-            var output = new FutureTask<>(() -> CommandOutput.capture(started.getInputStream(), log));
+            var output = new FutureTask<>(() -> CommandOutput.capture(
+                    started.getInputStream(),
+                    log,
+                    emitter == null ? null : delta -> emitter.emit(ToolResultBlock.text(delta))));
             var reader = new Thread(output, "jharness-command-output");
             reader.setDaemon(true);
             reader.start();
@@ -190,6 +204,10 @@ public final class ProjectCommand {
 
     synchronized void close() {
         closed = true;
+        cancelRunning();
+    }
+
+    synchronized void cancelRunning() {
         if (running != null && running.isAlive()) {
             cancelled = running;
             stopProcess(running);

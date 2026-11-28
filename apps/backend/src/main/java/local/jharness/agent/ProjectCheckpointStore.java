@@ -99,11 +99,12 @@ public final class ProjectCheckpointStore {
     @JsonIgnoreProperties({"text"})
     private interface SnapshotHeader {}
     private static final ObjectMapper HEADERS = JSON.copy().addMixIn(Snapshot.class, SnapshotHeader.class);
-    private static final ConcurrentHashMap<Path, Object> LOCKS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Path, Clock> LOCKS = new ConcurrentHashMap<>();
     private final Path root;
     private final Path directory;
     private final Path changeSetDirectory;
-    private final Object lock;
+    private static final class Clock { long last = -1; }
+    private final Clock lock;
 
     private record PlannedFile(String path, List<Summary> checkpoints) {
         Summary first() { return checkpoints.get(0); }
@@ -114,7 +115,7 @@ public final class ProjectCheckpointStore {
         root = project.toRealPath();
         directory = Files.createDirectories(workspace.resolve("checkpoints"));
         changeSetDirectory = Files.createDirectories(workspace.resolve("checkpoint-change-sets"));
-        lock = LOCKS.computeIfAbsent(directory.toAbsolutePath().normalize(), ignored -> new Object());
+        lock = LOCKS.computeIfAbsent(directory.toRealPath(), ignored -> new Clock());
     }
 
     public ToolResultBlock run(
@@ -123,10 +124,10 @@ public final class ProjectCheckpointStore {
             String operation,
             String relativePath,
             Supplier<ToolResultBlock> action) {
-        String id = UUID.randomUUID().toString();
-        Path file = safeFile(relativePath);
-        Checkpoint record;
         synchronized (lock) {
+            String id = UUID.randomUUID().toString();
+            Path file = safeFile(relativePath);
+            Checkpoint record;
             long now = nextTimestamp();
             record = new Checkpoint(
                     id,
@@ -140,15 +141,27 @@ public final class ProjectCheckpointStore {
                     snapshot(file),
                     new Snapshot(false, "", ""));
             save(record);
-        }
-        ToolResultBlock result;
-        Snapshot after;
-        try {
-            result = action.get();
-            after = snapshot(file);
-            if ("SUCCESS".equals(result.getState().name()) && !after.exists())
-                throw new IllegalStateException("写入完成后找不到文件，检查点无法用于恢复。");
-        } catch (RuntimeException error) {
+            ToolResultBlock result;
+            Snapshot after;
+            try {
+                result = action.get();
+                after = snapshot(file);
+                if ("SUCCESS".equals(result.getState().name()) && !after.exists())
+                    throw new IllegalStateException("写入完成后找不到文件，检查点无法用于恢复。");
+            } catch (RuntimeException error) {
+                save(new Checkpoint(
+                        record.id(),
+                        record.sessionId(),
+                        record.runId(),
+                        record.operation(),
+                        record.path(),
+                        record.createdAt(),
+                        System.currentTimeMillis(),
+                        Status.ERROR,
+                        record.before(),
+                        new Snapshot(false, "", "")));
+                throw error;
+            }
             save(new Checkpoint(
                     record.id(),
                     record.sessionId(),
@@ -157,23 +170,11 @@ public final class ProjectCheckpointStore {
                     record.path(),
                     record.createdAt(),
                     System.currentTimeMillis(),
-                    Status.ERROR,
+                    result.getState().name().equals("SUCCESS") ? Status.SUCCESS : Status.ERROR,
                     record.before(),
-                    new Snapshot(false, "", "")));
-            throw error;
+                    after));
+            return result;
         }
-        save(new Checkpoint(
-                record.id(),
-                record.sessionId(),
-                record.runId(),
-                record.operation(),
-                record.path(),
-                record.createdAt(),
-                System.currentTimeMillis(),
-                result.getState().name().equals("SUCCESS") ? Status.SUCCESS : Status.ERROR,
-                record.before(),
-                after));
-        return result;
     }
 
     public List<Summary> list(String sessionId) {
@@ -338,6 +339,10 @@ public final class ProjectCheckpointStore {
     }
 
     public Checkpoint restore(String id) {
+        synchronized (lock) { return restoreLocked(id); }
+    }
+
+    private Checkpoint restoreLocked(String id) {
         var checkpoint = get(id);
         if (!checkpoint.status().equals(Status.SUCCESS))
             throw new IllegalArgumentException("只有已成功完成的检查点可以恢复。");
@@ -448,10 +453,15 @@ public final class ProjectCheckpointStore {
     }
 
     private long nextTimestamp() {
+        if (lock.last < 0) lock.last = latestTimestamp();
+        return lock.last = Math.max(System.currentTimeMillis(), lock.last + 1);
+    }
+
+    private long latestTimestamp() {
         long latest = 0;
         try (var files = Files.list(directory)) {
             for (Path path : files.filter(item -> item.getFileName().toString().endsWith(".json"))
-                    .limit(2000).toList()) {
+                    .toList()) {
                 try {
                     latest = Math.max(latest, HEADERS.readValue(path.toFile(), Checkpoint.class).createdAt());
                 } catch (IOException ignored) {
@@ -461,7 +471,7 @@ public final class ProjectCheckpointStore {
         } catch (IOException ignored) {
             // The directory exists; fall back to wall-clock ordering.
         }
-        return Math.max(System.currentTimeMillis(), latest + 1);
+        return latest;
     }
 
     private RestorePreview previewLocked(String sessionId, String runId) {
@@ -492,7 +502,7 @@ public final class ProjectCheckpointStore {
 
     private List<PlannedFile> planned(String sessionId, String runId) {
         var grouped = new LinkedHashMap<String, List<Summary>>();
-        for (Summary summary : list(sessionId)) {
+        for (Summary summary : summaries(sessionId, Integer.MAX_VALUE)) {
             if (!runId.equals(summary.runId()) || !Status.SUCCESS.equals(summary.status())) continue;
             grouped.computeIfAbsent(summary.path(), ignored -> new ArrayList<>()).add(summary);
         }

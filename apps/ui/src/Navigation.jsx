@@ -707,6 +707,13 @@ export function NavigationPanel({ panel, close, projects, project, bookmarks, op
           <span><b>{context.checkpointCount}</b>个检查点</span>
           <span><b>{context.pendingInteractions}</b>项待处理</span>
         </div>
+        {context.tokenUsage?.modelCalls > 0 && <div className="context-usage" aria-label="Token 与缓存用量">
+          <span>模型调用 <b>{context.tokenUsage.modelCalls}</b> 次</span>
+          <span>输入 <b>{context.tokenUsage.inputTokens.toLocaleString()}</b></span>
+          <span>输出 <b>{context.tokenUsage.outputTokens.toLocaleString()}</b></span>
+          <span>缓存命中 <b>{context.tokenUsage.cachedTokens.toLocaleString()}</b></span>
+          {context.tokenUsage.reasoningTokens > 0 && <span>推理 <b>{context.tokenUsage.reasoningTokens.toLocaleString()}</b></span>}
+        </div>}
         {context.branch && <div className="context-note">
           <span>分叉自会话 {context.branch.sourceSessionId.slice(0, 8)} 的第 {context.branch.sourceSeq} 条事件。</span>
           <button type="button" className="secondary" onClick={() => {

@@ -32,7 +32,6 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
   const requests = [];
   let backendLog = '';
   let websiteReads = 0;
-  let stalledReads = 0;
   let endless = false;
   let holdForSteer = false;
   let releaseHeldModel;
@@ -41,11 +40,6 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     if (request.url === '/fixture-page') {
       websiteReads++;
       return response.end('TEST-WEB-PAGE');
-    }
-    if (request.url === '/in-flight-page') {
-      stalledReads++;
-      server.emit('in-flight-read');
-      return;
     }
     let raw = '';
     for await (const chunk of request) raw += chunk;
@@ -221,7 +215,10 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     await copyFile(path.join(pluginSource, 'plugin.cjs'), path.join(pluginDirectory, 'plugin.cjs'));
     const pluginManifest = JSON.parse(await readFile(path.join(pluginSource, 'jharness-plugin.json'), 'utf8'));
     pluginManifest.executable = process.execPath;
-    pluginManifest.arguments = [path.join(pluginDirectory, 'plugin.cjs')];
+    const pluginCalls = path.join(root, 'plugin-calls.txt');
+    await writeFile(pluginCalls, '');
+    pluginManifest.tools.push({ ...pluginManifest.tools[0], name: 'plugin_record', readOnly: false });
+    pluginManifest.arguments = [path.join(pluginDirectory, 'plugin.cjs'), pluginCalls];
     await writeFile(path.join(pluginDirectory, 'jharness-plugin.json'), JSON.stringify(pluginManifest));
     assert.deepEqual(await call('listExternalPlugins'), []);
     const installedPlugin = await call('installExternalPlugin', { directory: pluginDirectory });
@@ -242,6 +239,98 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     assert.ok(requests[pluginRequestStart].body.tools.some(tool => tool.function.name === 'plugin_echo'));
     assert.match(JSON.stringify(requests.at(-1).body.messages.filter(message => message.role === 'tool')),
       /PLUGIN-ECHO-42/);
+    for (const permission of ['ask', 'durable']) {
+      const runId = randomUUID();
+      await call('chat', { ...context, sessionId: randomUUID(), ...model, runId, permission, message: '调用只读插件' });
+      assert.notEqual((await waitEvent(runId, 'done')).data.status, 'suspended');
+      assert.ok(!events.some(event => event.runId === runId && event.event === 'approval'));
+      assert.equal(JSON.parse(requests.at(-1).body.messages.findLast(message => message.role === 'tool').content).text, 'PLUGIN-ECHO-42');
+    }
+    let expectedCalls = '';
+    for (const permission of ['ask', 'durable', 'full']) {
+      for (const allow of permission === 'full' ? [true] : [false, true]) {
+        const session = { ...context, sessionId: randomUUID() };
+        const runId = randomUUID();
+        const text = permission + '-' + allow;
+        steps = [['plugin_record', { text }]];
+        await call('chat', { ...session, ...model, runId, permission, message: '记录测试调用' });
+        if (permission === 'full') {
+          await waitEvent(runId, 'done');
+          assert.ok(!events.some(event => event.runId === runId && event.event === 'approval'));
+        } else {
+          let task;
+          let approval;
+          if (permission === 'durable') {
+            assert.equal((await waitEvent(runId, 'done')).data.status, 'suspended');
+            task = await call('task', session);
+            [approval] = task.approvals;
+          } else {
+            approval = (await waitEvent(runId, 'approval')).data;
+          }
+          assert.equal(approval.operation, 'plugin_tool');
+          assert.equal(approval.path, 'plugin_record');
+          assert.equal(approval.before, '');
+          assert.deepEqual(JSON.parse(approval.after), { text });
+          assert.equal(await readFile(pluginCalls, 'utf8'), expectedCalls);
+          if (task) {
+            const resumed = randomUUID();
+            await call('resumeTask', { ...session, ...model, key: 'updated-key', turnId: task.turnId, runId: resumed,
+              answers: { [approval.id]: allow } });
+            assert.equal((await waitEvent(resumed, 'done')).data.status, 'completed');
+            assert.equal(requests.at(-1).auth, 'Bearer updated-key');
+          } else {
+            assert.equal(await call('approve', { runId, approvalId: approval.id, allow }), true);
+            await waitEvent(runId, 'done');
+            assert.equal((await approvalRecord(approval.id)).status, allow ? 'COMPLETED' : 'DENIED');
+          }
+        }
+        if (allow) expectedCalls += text + '\n';
+        assert.equal(await readFile(pluginCalls, 'utf8'), expectedCalls);
+      }
+    }
+    // Hold an approved call after its observable effect and kill the backend before its reply.
+    const stalled = randomUUID();
+    steps = [['plugin_record', { text: 'hold' }]];
+    await call('chat', { ...context, sessionId: randomUUID(), ...model, runId: stalled,
+      permission: 'ask', message: '记录等待中的插件调用' });
+    const stalledApproval = (await waitEvent(stalled, 'approval')).data;
+    assert.equal(await call('approve', { runId: stalled, approvalId: stalledApproval.id, allow: true }), true);
+    async function waitForPluginCalls(expected) {
+      for (let i = 0; i < 100; i++) {
+        if (await readFile(pluginCalls, 'utf8') === expected) return;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      assert.equal(await readFile(pluginCalls, 'utf8'), expected);
+    }
+    await waitForPluginCalls(expectedCalls + 'hold\n');
+    assert.equal((await approvalRecord(stalledApproval.id)).status, 'APPROVED');
+    assert.equal(await call('dismissApproval', { projectId: context.projectId, approvalId: stalledApproval.id }), false);
+    const stalledExit = once(child, 'exit');
+    child.kill();
+    await stalledExit;
+    call = launch();
+    const stalledRecord = await approvalRecord(stalledApproval.id);
+    assert.equal(stalledRecord.status, 'INTERRUPTED');
+    assert.equal(stalledRecord.interruptedFrom, 'APPROVED');
+    assert.equal(await call('approve', { runId: stalled, approvalId: stalledApproval.id, allow: true }), false);
+    const durablePlugin = { ...context, sessionId: randomUUID() };
+    const firstRun = randomUUID();
+    await call('chat', { ...durablePlugin, ...model, runId: firstRun, permission: 'durable', message: '核对中断的插件调用' });
+    assert.equal((await waitEvent(firstRun, 'done')).data.status, 'suspended');
+    const heldTask = await call('task', durablePlugin);
+    await call('resumeTask', { ...durablePlugin, ...model, turnId: heldTask.turnId, runId: randomUUID(),
+      answers: { [heldTask.approvals[0].id]: true } });
+    await waitForPluginCalls(expectedCalls + 'hold\nhold\n');
+    const pluginExit = once(child, 'exit');
+    child.kill();
+    await pluginExit;
+    call = launch();
+    const [interruptedPlugin] = await call('tasks', { sessions: [durablePlugin] });
+    assert.equal(interruptedPlugin.uncertain, true);
+    assert.deepEqual(interruptedPlugin.uncertainCalls.map(c => c.name), ['plugin_record']);
+    await assert.rejects(call('resumeTask', { ...durablePlugin, ...model, turnId: heldTask.turnId,
+      runId: randomUUID(), answers: {} }), /待核对/);
+    assert.equal(await readFile(pluginCalls, 'utf8'), expectedCalls + 'hold\nhold\n');
     assert.equal(await call('uninstallExternalPlugin', { pluginId: 'fixture.echo' }), true);
     assert.deepEqual(await call('listExternalPlugins'), []);
     // The creation-mode approval registers an isolated copy for A. B has its own pin.
@@ -251,7 +340,9 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     await mkdir(createdDir);
     const script = await readFile(path.join(pluginSource, 'plugin.cjs'), 'utf8');
     await writeFile(path.join(createdDir, 'plugin.cjs'), script);
-    pluginManifest.arguments = [path.join(createdDir, 'plugin.cjs')];
+    pluginManifest.executable = 'node';
+    pluginManifest.arguments = ['plugin.cjs'];
+    pluginManifest.tools.pop();
     await writeFile(path.join(createdDir, 'jharness-plugin.json'), JSON.stringify(pluginManifest));
     steps = [['install_plugin', { directory: 'echo' }]];
     const createRun = randomUUID();
@@ -326,9 +417,11 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     assert.equal((await call('removeBookmark', { id: saved[0].id })).length, 1);
 
     const ask = randomUUID();
+    const askSession = { ...context, sessionId: randomUUID() };
     steps = [['edit_file', { path: 'README.md', old_text: 'ORCHID-28', new_text: 'NOT-APPROVED' }]];
-    await call('chat', { ...context, sessionId: randomUUID(), ...model, runId: ask, permission: 'ask', message: '编辑' });
+    await call('chat', { ...askSession, ...model, runId: ask, permission: 'ask', message: '编辑' });
     const edit = await waitEvent(ask, 'approval');
+    await assert.rejects(call('chat', { ...askSession, ...model, runId: randomUUID(), permission: 'durable', message: 'busy' }), /已有任务正在执行/);
     assert.equal(edit.data.path, 'README.md');
     assert.equal(edit.data.after, 'NOT-APPROVED');
     assert.equal((await approvalRecord(edit.data.id)).status, 'PENDING');
@@ -561,43 +654,29 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     assert.match(maintained.summary, /已整理/);
     assert.deepEqual(maintained.archive, ['2000-01-01.md']);
     assert.match(await call('memoryRead', { ...context, name: '2000-01-01.md', archive: true }), /OLD-LEDGER-18/);
-    const web = randomUUID();
     const url = 'http://127.0.0.1:' + server.address().port + '/fixture-page';
     steps = [['web_fetch', { url }]];
+    for (const permission of ['full', 'durable']) {
+      const runId = randomUUID();
+      await call('chat', { ...context, sessionId: randomUUID(), ...model, runId, permission, message: '读取测试网页' });
+      const done = await waitEvent(runId, 'done');
+      assert.notEqual(done.data.status, 'suspended');
+      assert.ok(!events.some(event => event.runId === runId && event.event === 'approval'));
+      const result = requests.at(-1).body.messages.filter(message => message.role === 'tool').at(-1);
+      assert.match(result.content, permission === 'durable' ? /Permission denied by rules/ : /非公网地址/);
+      assert.equal(websiteReads, 0);
+    }
+    // Exercise the public URL approval protocol offline by declining a literal address.
+    const web = randomUUID();
+    const publicUrl = 'https://93.184.216.34/';
+    steps = [['web_fetch', { url: publicUrl }]];
     await call('chat', { ...context, sessionId: randomUUID(), ...model, runId: web,
-      permission: 'full', message: '读取测试网页' });
-    const approval = await waitEvent(web, 'approval');
-    assert.equal(approval.data.operation, 'web_fetch');
-    assert.equal(approval.data.after, url);
-    assert.equal(websiteReads, 0);
-    await call('approve', { runId: web, approvalId: approval.data.id, allow: true });
+      permission: 'full', message: '审批测试网页' });
+    const approval = (await waitEvent(web, 'approval')).data;
+    assert.equal(approval.operation, 'web_fetch');
+    assert.equal(approval.after, publicUrl);
+    await call('approve', { runId: web, approvalId: approval.id, allow: false });
     await waitEvent(web, 'done');
-    assert.equal(websiteReads, 1);
-    assert.match(JSON.stringify(requests.at(-1).body.messages.filter(message => message.role === 'tool')), /TEST-WEB-PAGE/);
-
-    const stalled = randomUUID();
-    steps = [['web_fetch', { url: new URL('/in-flight-page', url).href }]];
-    await call('chat', { ...context, sessionId: randomUUID(), ...model, runId: stalled,
-      permission: 'full', message: '读取一个尚未返回的网页' });
-    const stalledApproval = await waitEvent(stalled, 'approval');
-    const requestReceived = once(server, 'in-flight-read', { signal: AbortSignal.timeout(10000) });
-    const [allowed] = await Promise.all([
-      call('approve', { runId: stalled, approvalId: stalledApproval.data.id, allow: true }),
-      requestReceived
-    ]);
-    assert.equal(allowed, true);
-    assert.equal((await approvalRecord(stalledApproval.data.id)).status, 'APPROVED');
-    assert.equal(await call('dismissApproval', { projectId: context.projectId, approvalId: stalledApproval.data.id }), false);
-    const stalledExit = once(child, 'exit');
-    child.kill();
-    await stalledExit;
-    call = launch();
-    const stalledRecord = await approvalRecord(stalledApproval.data.id);
-    assert.equal(stalledRecord.status, 'INTERRUPTED');
-    assert.equal(stalledRecord.interruptedFrom, 'APPROVED');
-    assert.equal(await call('approve', { runId: stalled, approvalId: stalledApproval.data.id, allow: true }), false);
-    assert.equal(stalledReads, 1);
-    assert.equal((await approvalRecord(approval.data.id)).status, 'COMPLETED');
 
     const durable = { ...context, sessionId: randomUUID() };
     const durableRun = randomUUID();
@@ -684,6 +763,25 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
 
     const durableCommandContext = { ...context, sessionId: randomUUID() };
     const durableCommandSteps = steps;
+    const stopSession = { ...context, sessionId: randomUUID() };
+    steps = [['run_command', { command: "$p = Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -Command Start-Sleep 30' -PassThru; Set-Content child.pid $p.Id; Wait-Process -Id $p.Id" }]];
+    const stopSubmit = randomUUID();
+    await call('chat', { ...stopSession, ...model, runId:stopSubmit, permission:'durable', message:'stop command' });
+    assert.equal((await waitEvent(stopSubmit,'done')).data.status, 'suspended');
+    const stopTask = await call('task',stopSession);
+    const stopResume = randomUUID();
+    await call('resumeTask', { ...stopSession,...model,turnId:stopTask.turnId,runId:stopResume,answers:{[stopTask.approvals[0].id]:true} });
+    let pid;
+    for (let i=0; i<100 && !pid; i++) {
+      pid = Number(await readFile(path.join(projectPath,'child.pid'),'utf8').catch(() => ''));
+      if (!pid) await new Promise(resolve => setTimeout(resolve,50));
+    }
+    assert.ok(pid > 0);
+    assert.doesNotThrow(() => process.kill(pid,0));
+    await call('stop',{runId:stopResume});
+    await waitEvent(stopResume,'done');
+    assert.throws(() => process.kill(pid,0), { code:'ESRCH' });
+
     steps = [
       ['run_command', { command: `@{ check = 'DURABLE-COMMAND-9'; padding = 'x' * 30000; passed = $true } | ConvertTo-Json -Compress` }],
       ['acceptance_write', { criteria: ['检查结果的 passed 字段为 true'] }],
@@ -762,8 +860,13 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     await call('chat', { ...steerContext, ...model, runId: steerRun,
       permission: 'durable', message: '读取 README 并继续' });
     await modelHeld;
+    await assert.rejects(call('chat', { ...steerContext, ...model, runId: randomUUID(), permission: 'ask', message: 'busy' }), /已有任务正在执行/);
+    await assert.rejects(call('resumeTask', { ...steerContext, ...model, runId: randomUUID() }), /已有任务正在执行/);
     assert.equal(await call('steer', { runId: steerRun, message: 'STEER-TOKEN-77' }), true);
+    const queuedWhileRunning = randomUUID();
+    await call('chat', { ...steerContext, ...model, runId:queuedWhileRunning, permission:'durable', message:'追加排队任务' });
     releaseHeldModel();
+    assert.equal((await waitEvent(queuedWhileRunning, 'done')).data.status, 'completed');
     assert.equal((await waitEvent(steerRun, 'done')).data.status, 'completed');
     assert.ok(requests.slice(steerRequestStart).some(request =>
       JSON.stringify(request.body.messages).includes('STEER-TOKEN-77')));
@@ -852,6 +955,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     const reportContext = { ...context, sessionId: randomUUID() };
     const reportRun = randomUUID();
     const reportOriginalSteps = steps;
+    await writeFile(path.join(projectPath, '.env'), 'private-fixture');
     steps = [
       ['todo_write', { todos: [
         { content: '创建交付物', status: 'completed', priority: 'high' },
@@ -860,11 +964,13 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
       ['create_file', { path: 'Report.md', content: '# REPORT-EVIDENCE' }, '已创建 Report.md'],
       ['deliver_artifact', {
         filePath: 'Report.md', fileName: 'report.md', description: 'Evidence report'
-      }, 'Delivered Report.md']
+      }, 'Delivered Report.md'],
+      ['deliver_artifact', { filePath: '.env', fileName: 'env.txt' }]
     ];
     await call('chat', { ...reportContext, ...model, runId: reportRun,
       permission: 'full', message: '生成并验证任务交付物' });
     await waitEvent(reportRun, 'done');
+    assert.match(requests.at(-1).body.messages.findLast(message => message.role === 'tool').content, /无法访问此项目文件/);
     const report = (await call('taskReport', reportContext))
       .find(item => item.runId === reportRun);
     assert.equal(report.plan.revision, 1);

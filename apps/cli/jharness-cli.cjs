@@ -267,6 +267,9 @@ async function run(options, dataDirectory) {
     if (event === 'done') finished({ status: data.status || 'done', selected, runId });
     if (event === 'approval') {
       if (prompts) {
+        if (data.operation === 'plugin_tool') {
+          process.stderr.write('外部插件将以当前用户权限运行。参数 ' + data.after + '\n');
+        }
         void prompts.question(
           '批准 ' + data.operation + (data.path ? ' ' + data.path : '') + '？[y/N] ')
           .then(answer => backend.call('approve', {
@@ -306,7 +309,8 @@ async function run(options, dataDirectory) {
       if (!options.json) {
         process.stderr.write('任务等待审批。使用桌面应用继续，或在 TTY 中重新运行并批准。\n');
         for (const approval of task.approvals || []) {
-          process.stderr.write('- ' + approval.operation + ' ' + (approval.path || '') + '\n');
+          process.stderr.write('- ' + approval.operation + ' ' + (approval.path || '')
+            + (approval.operation === 'plugin_tool' ? ' ' + approval.after : '') + '\n');
         }
       }
       return 3;

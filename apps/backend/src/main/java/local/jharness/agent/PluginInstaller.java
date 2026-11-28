@@ -15,6 +15,7 @@ public final class PluginInstaller {
              "tools":[{"name":"example_echo","description":"Echo text","readOnly":true,"inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]}
             脚本从 stdin 逐行读取 JSON。method 为 tool_call 时，从 params.tool、params.input 读取调用并向 stdout 写一行
             {"id":原请求ID,"result":{"text":"返回值"}}，失败返回 {"id":原请求ID,"error":"原因"}。shutdown 时退出。
+            executable 可用 node、java、python、python3，或 ./ 开头的插件内程序路径。
             获批安装后，下一条用户消息可使用新工具。
             """;
     private final Path project;
@@ -31,9 +32,9 @@ public final class PluginInstaller {
     public ToolResultBlock install(@ToolParam(name = "directory", description = "Plugin directory relative to the project") String directory) {
         try {
             var root = project.toRealPath();
-            var folder = root.resolve(directory).toRealPath();
-            if (!folder.startsWith(root)) return ToolResultBlock.error("插件目录必须位于当前项目内。");
-            var plugin = manager.preview(folder);
+            var folder = ProjectTools.resolveVisiblePath(root, directory);
+            if (folder.equals(root)) return ToolResultBlock.error("请将插件放在独立的项目子目录中。");
+            var plugin = manager.previewForCreation(folder);
             String details = plugin.id() + " " + plugin.version() + "\nSHA-256：" + plugin.digest() + "\n程序：" + plugin.executable()
                     + "\n参数：" + plugin.arguments() + "\n工具："
                     + plugin.tools().stream().map(ExternalPluginManager.ToolSpec::name).toList();

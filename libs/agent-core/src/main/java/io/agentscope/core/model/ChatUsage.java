@@ -16,6 +16,7 @@
 package io.agentscope.core.model;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.Objects;
 
@@ -26,6 +27,7 @@ import java.util.Objects;
  * including input tokens (prompt), output tokens (generated response), input/output token
  * breakdowns, and execution time.
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public class ChatUsage {
 
     private final int inputTokens;

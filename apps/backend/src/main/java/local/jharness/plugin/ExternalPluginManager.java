@@ -130,6 +130,28 @@ public final class ExternalPluginManager implements AutoCloseable {
         return definition(directory, snapshots.inspect(directory).digest());
     }
 
+    /** Model-created installations allow named runtimes or explicit plugin-relative programs. */
+    public Definition previewForCreation(Path directory) throws IOException {
+        Path folder = directory.toRealPath();
+        var snapshot = snapshots.inspect(folder);
+        byte[] bytes = PluginSnapshots.readManifest(folder.resolve(MANIFEST));
+        if (!PluginSnapshots.digest(bytes).equals(snapshot.files().get(MANIFEST)))
+            throw new IOException("插件清单已更改，请重新预览。");
+        JsonNode manifest = JSON.readTree(bytes);
+        String value = required(manifest, "executable");
+        if (!java.util.Set.of("node", "java", "python", "python3").contains(value)) {
+            Path path = Path.of(value);
+            if (path.getRoot() != null || value.contains(":") || value.startsWith("\\")
+                    || !(value.contains("/") || value.contains("\\"))
+                    || !folder.resolve(path).normalize().startsWith(folder)) {
+                throw new IOException("启动程序应为插件内的相对路径或 node、java、python、python3。");
+            }
+            if (!Files.isRegularFile(folder.resolve(path), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("插件启动程序应为普通文件。");
+        }
+        return definition(manifest, snapshot.digest(), folder, folder);
+    }
+
     private Stored pinned(Definition approved, boolean enabled) throws IOException {
         Path copy = snapshots.pin(approved.directory(), approved.digest());
         var frozen = definition(copy, approved.digest(), approved.directory(), approved.directory());
@@ -267,7 +289,7 @@ public final class ExternalPluginManager implements AutoCloseable {
                     var host = start(definition);
                     definition.tools().forEach(tool -> names.add(tool.name()));
                     for (var tool : definition.tools())
-                        result.add(new ProcessTool(definition.id(), tool, host));
+                        result.add(new ProcessTool(definition.id(), definition.digest(), tool, host));
                     errors.remove(definition.id());
                 } catch (Exception error) {
                     String id = pluginId(stored);
@@ -313,13 +335,17 @@ public final class ExternalPluginManager implements AutoCloseable {
         Path manifest = folder.resolve(MANIFEST).toRealPath();
         if (!manifest.startsWith(folder))
             throw new IllegalArgumentException("插件清单超出安装目录。");
-        JsonNode root = JSON.readTree(manifest.toFile());
+        return definition(JSON.readTree(PluginSnapshots.readManifest(manifest)), digest, source, directory);
+    }
+
+    private Definition definition(JsonNode root, String digest, Path source, Path directory) throws IOException {
         String id = required(root, "id");
         if (!id.matches("[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}"))
             throw new IllegalArgumentException("插件 id 无效。");
         int apiVersion = root.path("apiVersion").asInt(1);
         if (apiVersion != 1) throw new IllegalArgumentException("不支持的插件 API 版本。");
-        Path executable = resolveExecutable(directory, rebase(source, directory, required(root, "executable")));
+        String declaredExecutable = required(root, "executable");
+        Path executable = resolveExecutable(directory, rebase(source, directory, declaredExecutable));
         var arguments = new ArrayList<String>();
         for (var argument : root.path("arguments"))
             arguments.add(rebase(source, directory, argument.asText()));
@@ -470,12 +496,18 @@ public final class ExternalPluginManager implements AutoCloseable {
         return error.getClass().getSimpleName();
     }
 
+    public static String toolVersion(AgentTool tool) {
+        return tool instanceof ProcessTool process ? process.digest : "";
+    }
+
     private final class ProcessTool extends ToolBase {
         private final String pluginId;
         private final ToolSpec spec;
         private final PluginProcessHost host;
 
-        private ProcessTool(String pluginId, ToolSpec spec, PluginProcessHost host) {
+        private final String digest;
+
+        private ProcessTool(String pluginId, String digest, ToolSpec spec, PluginProcessHost host) {
             super(ToolBase.builder()
                     .name(spec.name())
                     .title(spec.name())
@@ -484,6 +516,7 @@ public final class ExternalPluginManager implements AutoCloseable {
                     .readOnly(spec.readOnly())
                     .concurrencySafe(false));
             this.pluginId = pluginId;
+            this.digest = digest;
             this.spec = spec;
             this.host = host;
         }

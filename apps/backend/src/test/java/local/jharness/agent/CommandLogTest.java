@@ -72,11 +72,13 @@ class CommandLogTest {
             long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
             while (!Files.exists(started) && System.nanoTime() < deadline) Thread.sleep(50);
             assertTrue(Files.exists(started));
-            tool.close();
+            tool.cancelRunning();
             execution.get(10, java.util.concurrent.TimeUnit.SECONDS);
             var receipt = reports.reports("session", List.of()).get(0).commands().get(0);
             assertNull(receipt.exitCode());
             assertEquals(TaskReportStore.CommandOutcome.UNKNOWN, receipt.outcome());
+            assertEquals("SUCCESS", tool.run(RuntimeContext.builder().userId("user").sessionId("session").build(),
+                    "Write-Output ready").getState().name());
         } finally {
             tool.close();
             executor.shutdownNow();
@@ -116,5 +118,40 @@ class CommandLogTest {
         assertEquals(0, latest.exitCode());
         assertEquals(receipt.testFailures(), latest.testFailures());
         assertThrows(IllegalArgumentException.class, () -> reopened.commandLog("other", "run", receipt.id()));
+    }
+
+    @Test
+    void truncatedMultibyteUtf8NeverProducesReplacementCharactersAndStreamsDeltas() throws Exception {
+        // Construct >12,000 bytes where 3-byte CJK ('中') and 4-byte Emoji ('🚀') straddle 6,000-byte boundaries
+        for (int pad = 5997; pad <= 6000; pad++) {
+            String text = "a".repeat(pad) + "中文测试🚀🔥".repeat(800) + "z".repeat(pad);
+            byte[] data = text.getBytes(StandardCharsets.UTF_8);
+            assertTrue(data.length > 14_000);
+            var streamed = new StringBuilder();
+            Path logFile = temporary.resolve("utf8-" + pad + ".log");
+            var result = CommandOutput.capture(new ByteArrayInputStream(data), logFile, streamed::append);
+            assertTrue(result.truncated());
+            assertEquals(-1, result.text().indexOf('\uFFFD'), "Unexpected U+FFFD at pad=" + pad + ": " + result.text());
+            assertEquals(-1, streamed.toString().indexOf('\uFFFD'));
+            assertTrue(streamed.length() > 0 && streamed.length() <= 16_000);
+            assertArrayEquals(data, Files.readAllBytes(logFile));
+        }
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
+    void runCommandStreamsLiveChunksThroughToolEmitter() throws Exception {
+        var reports = new TaskReportStore(temporary.resolve("stream-ws"));
+        var tool = new ProjectCommand(temporary, (op, path, before, after, denied, action) -> action.get(),
+                reports, () -> "run-stream");
+        var emitted = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var context = RuntimeContext.builder().userId("user").sessionId("session").build();
+        var result = tool.run(context, "Write-Output 'LIVE-LINE-1'; Write-Output 'LIVE-LINE-2'",
+                chunk -> chunk.getOutput().stream()
+                        .filter(TextBlock.class::isInstance)
+                        .map(b -> ((TextBlock) b).getText())
+                        .forEach(emitted::add));
+        assertEquals("SUCCESS", result.getState().name());
+        String joined = String.join("", emitted);
+        assertTrue(joined.contains("LIVE-LINE-1") && joined.contains("LIVE-LINE-2"), joined);
     }
 }

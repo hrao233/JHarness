@@ -37,6 +37,7 @@ function App() {
   const [run, setRun] = useState(null);
   const [browserBusy, setBrowserBusy] = useState(false);
   const [phase, setPhase] = useState(null);
+  const [usage, setUsage] = useState(null);
   const [notice, setNotice] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const [showSidebar, setShowSidebar] = useState(() => localStorage.getItem('sidebarVisible') !== 'false');
@@ -260,8 +261,23 @@ function App() {
         current.step = data.phase === 'summary' ? 'summary' : data.step;
         return setPhase(data);
       }
+      if (event === 'usage') {
+        setUsage({ sessionId: current.selection?.session, ...data });
+        return;
+      }
       const step = current.step;
       setItems(previous => {
+        if (event === 'thinking') {
+          const index = previous.findLastIndex(item => item.role === 'assistant' && item.runId === current.id
+            && item.step === step);
+          if (index < 0) return [...previous, { replyId: data.replyId, role: 'assistant',
+            runId: current.id, step, text: '', thinking: data.delta }];
+          const item = previous[index];
+          return previous.map((value, i) => i === index
+            ? { ...item, replyId: data.replyId || item.replyId,
+              thinking: ((item.replyId && data.replyId && data.replyId !== item.replyId) ? '' : (item.thinking || '')) + data.delta }
+            : value);
+        }
         if (event === 'text' || event === 'result') {
           const index = previous.findLastIndex(item => item.role === 'assistant' && item.runId === current.id
             && item.step === step);
@@ -270,23 +286,24 @@ function App() {
           const item = previous[index];
           return previous.map((value, i) => i === index
             ? { ...item, id: data.id ?? item.id, replyId: data.replyId ?? item.replyId,
-              text: event !== 'text' ? data.text : data.replyId === item.replyId ? item.text + data.delta : data.delta }
+              text: event !== 'text' ? data.text : (!item.text || data.replyId === item.replyId) ? item.text + data.delta : data.delta }
             : value);
         }
         if (event === 'tool-start') {
           return [...previous, { role: 'tool', id: current.id + ':' + step + ':' + data.toolId, toolId: data.toolId,
-            runId: current.id, name: data.name, status: '待执行', args: '', output: '' }];
+            runId: current.id, name: data.name, status: '待执行', args: '', output: '', liveOutput: '' }];
         }
         const toolIndex = previous.findLastIndex(item => item.role === 'tool'
           && item.runId === current.id && item.toolId === data.toolId);
         if (event === 'tool-execution' && toolIndex < 0) {
           return [...previous, { role: 'tool', id: current.id + ':' + step + ':' + data.toolId, toolId: data.toolId,
-            runId: current.id, name: data.name, status: '执行中', args: '', output: '' }];
+            runId: current.id, name: data.name, status: '执行中', args: '', output: '', liveOutput: '' }];
         }
         return previous.map((item, index) => {
           if (index !== toolIndex) return item;
           if (event === 'tool-execution') return { ...item, status: '执行中' };
           if (event === 'tool-args') return { ...item, args: (item.args + data.delta).slice(0, 16000) };
+          if (event === 'tool-progress') return { ...item, liveOutput: ((item.liveOutput || '') + data.delta).slice(0, 16000) };
           if (event === 'tool-output') return { ...item, output: (item.output + data.delta).slice(0, 16000) };
           if (event === 'tool-end') return { ...item, status: data.status };
           return item;
@@ -671,6 +688,10 @@ function App() {
         status={run && !approvals.length ? (phase
           ? '第 ' + phase.step + ' 步 · '
             + ({ acting: '执行工具', reasoning: '请求模型', summary: '整理本轮结果' }[phase.phase] || '执行中')
+            + (usage?.sessionId === session?.id && usage.totalTokens > 0
+              ? ` · 已用 ${usage.totalTokens.toLocaleString()} tokens`
+                + (usage.cachedTokens > 0 ? `（缓存命中 ${usage.cachedTokens.toLocaleString()}）` : '')
+              : '')
           : '正在准备…') : null}
         copy={copy} quote={run || loading ? null : quote} saved={bookmarks} onSave={saveBookmark}
         onFork={run || loading ? null : forkMessage}

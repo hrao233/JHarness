@@ -70,9 +70,16 @@ class BrowserSubagentTest {
         when(cdp.listen(any())).thenAnswer(call -> { listener.set(call.getArgument(0)); return (AutoCloseable) () -> {}; });
         when(cdp.send("Page.getFrameTree", Map.of())).thenReturn(node(Map.of("frameTree",
                 Map.of("frame",Map.of("id","main","url","https://search.example/")))));
-        var approvals = new ArrayList<String>();
+        var approvals = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var started = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
         var policy = new BrowserOriginPolicy(false,new HashSet<>(Set.of("https://search.example")),new HashSet<>(),
-                (origin,url) -> { approvals.add(origin); return true; });
+                (origin,url) -> {
+                    approvals.add(origin);
+                    started.countDown();
+                    try { return release.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+                });
         try (var registry = new BrowserHostRegistry(workspace)) {
             registry.host("project").client = cdp;
             try (var s = new BrowserSession(registry,"project","session","run",policy,new TaskReportStore(workspace),e -> {})) {
@@ -84,6 +91,12 @@ class BrowserSubagentTest {
                 paused(listener.get(),"3","child","http://localhost:3000/embed");
                 assertTrue(approvals.isEmpty());
                 paused(listener.get(),"4","main","https://third.example/home");
+                assertTrue(started.await(2, java.util.concurrent.TimeUnit.SECONDS));
+                paused(listener.get(),"other","child","https://other.example/x");
+                verify(cdp).send("Fetch.failRequest",Map.of("requestId","other","errorReason","BlockedByClient"));
+                paused(listener.get(),"duplicate","main","https://third.example/another");
+                release.countDown();
+                verify(cdp,timeout(2000)).send("Fetch.continueRequest",Map.of("requestId","duplicate"));
                 paused(listener.get(),"5","child","https://third.example/embed");
                 assertEquals(List.of("https://third.example"),approvals);
                 for (String id : List.of("2","3","4","5"))

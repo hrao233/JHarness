@@ -78,4 +78,17 @@ class ProjectTextToolsTest {
         assertFalse(matches.contains("plain.txt:41 "));
         assertTrue(matches.contains("最多显示 40 条"));
     }
+
+    @Test
+    void rejectsWindowsReservedDeviceNamesAcrossProjectOperations() throws Exception {
+        var tools = new ProjectTools(project, (op, path, before, after, denied, action) -> action.get());
+        for (String reserved : java.util.List.of(
+                "CON", "nul", "PRN", "aux", "COM1", "com9.log", "LPT1.txt", "nul.md", "sub/con.json")) {
+            assertEquals("ERROR", tools.read(reserved, null, null).getState().name(), reserved);
+            assertEquals("ERROR", tools.create(reserved, "hello").getState().name(), reserved);
+            assertEquals("ERROR", tools.edit(reserved, "a", "b").getState().name(), reserved);
+            org.junit.jupiter.api.Assertions.assertThrows(
+                    java.io.IOException.class, () -> ProjectTools.resolveVisiblePath(project, reserved), reserved);
+        }
+    }
 }

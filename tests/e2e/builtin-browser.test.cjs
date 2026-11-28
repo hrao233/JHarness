@@ -181,6 +181,12 @@ for (const scenario of ['ask', 'durable', 'crash', 'cli']) test('browser workflo
       assert.equal(task.uncertain, true);
       assert.equal(task.uncertainCalls.length, 1);
       assert.equal(task.uncertainCalls[0].name, 'browser_task');
+      const valid = { ...ctx, turnId:task.turnId, provider:'compatible', model:'fixture', key:'fixture',
+        baseUrl:origin + '/v1', outcomes:{ [task.uncertainCalls[0].id]: 'error' } };
+      for (const invalid of [{ key:'' }, { baseUrl:'bad' }, { outcomes:{} }, { answers:{ extra:true } }]) {
+        await assert.rejects(call('reconcileTask', { ...valid, ...invalid, runId:randomUUID() }));
+        assert.deepEqual((await call('task',ctx)).uncertainCalls, task.uncertainCalls);
+      }
       await call('reconcileTask', { ...ctx, runId:randomUUID(), turnId:task.turnId,
         provider:'compatible', model:'fixture', key:'fixture', baseUrl:origin + '/v1',
         outcomes:{ [task.uncertainCalls[0].id]: 'error' } });

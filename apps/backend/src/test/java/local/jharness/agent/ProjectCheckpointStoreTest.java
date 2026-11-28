@@ -17,6 +17,69 @@ class ProjectCheckpointStoreTest {
     @TempDir Path temporary;
 
     @Test
+    void aSingleRestoreWaitsForAnInFlightEditAcrossStoreInstances() throws Exception {
+        Path project = Files.createDirectory(temporary.resolve("project"));
+        Path file = Files.writeString(project.resolve("note"), "initial");
+        Path workspace = temporary.resolve("workspace");
+        var edits = new ProjectCheckpointStore(workspace, project);
+        var restores = new ProjectCheckpointStore(workspace, project);
+        String session = UUID.randomUUID().toString(), run = UUID.randomUUID().toString();
+        edits.run(session, run, "edit_file", "note", () -> {
+            write(file, "first");
+            return ToolResultBlock.success("edited");
+        });
+        String first = edits.list(session).get(0).id();
+        var editing = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var attempting = new java.util.concurrent.CountDownLatch(1);
+        var workers = java.util.concurrent.Executors.newFixedThreadPool(2);
+        var seconds = java.util.concurrent.TimeUnit.SECONDS;
+        try {
+            var edit = workers.submit(() -> edits.run(session, run, "edit_file", "note", () -> {
+                editing.countDown();
+                try { assertTrue(release.await(5, seconds)); }
+                catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+                write(file, "second");
+                return ToolResultBlock.success("edited");
+            }));
+            assertTrue(editing.await(2, seconds));
+            var restore = workers.submit(() -> {
+                attempting.countDown();
+                assertThrows(IllegalStateException.class, () -> restores.restore(first));
+            });
+            assertTrue(attempting.await(2, seconds));
+            assertThrows(java.util.concurrent.TimeoutException.class,
+                    () -> restore.get(100, java.util.concurrent.TimeUnit.MILLISECONDS));
+            release.countDown();
+            edit.get(2, seconds);
+            restore.get(2, seconds);
+            assertEquals("second", Files.readString(file));
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void restoresBeyondTheDesktopHistoryLimit() throws Exception {
+        Path project = Files.createDirectory(temporary.resolve("project"));
+        Path file = Files.writeString(project.resolve("note"), "initial");
+        var store = new ProjectCheckpointStore(temporary.resolve("workspace"), project);
+        String session = UUID.randomUUID().toString(), run = UUID.randomUUID().toString();
+        for (int i = 0; i < 206; i++) {
+            String version = Integer.toString(i);
+            store.run(session, run, "edit_file", "note", () -> {
+                write(file, version);
+                return ToolResultBlock.success("edited");
+            });
+        }
+        assertEquals(200, store.list(session).size());
+        assertEquals(206, store.previewRun(session, run).checkpointCount());
+        store.restoreRun(session, run);
+        assertEquals("initial", Files.readString(file));
+    }
+
+    @Test
     void restoresOnlyWhenThePostCheckpointFileIsUnchanged() throws Exception {
         Path project = Files.createDirectories(temporary.resolve("project"));
         Path workspace = Files.createDirectories(temporary.resolve("workspace"));

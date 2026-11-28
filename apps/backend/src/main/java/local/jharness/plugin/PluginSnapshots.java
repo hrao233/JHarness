@@ -12,6 +12,11 @@ import java.util.TreeMap;
 
 /** Content-addressed copies of files inside an approved plugin directory. */
 final class PluginSnapshots {
+    private static final int MAX_DEPTH = 16;
+    private static final int MAX_FILES = 512;
+    private static final long MAX_FILE_BYTES = 16L * 1024 * 1024;
+    private static final long MAX_TOTAL_BYTES = 32L * 1024 * 1024;
+
     record Contents(String digest, Map<String, String> files) {}
     private final Path root;
 
@@ -54,8 +59,15 @@ final class PluginSnapshots {
     private Contents scan(Path source, Path dest) throws IOException {
         var files = new TreeMap<String, String>();
         Files.walkFileTree(source, new SimpleFileVisitor<>() {
+            private int fileCount;
+            private int directoryCount;
+            private long totalBytes;
+            private final byte[] buffer = new byte[8192];
+
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
                 Path relative = source.relativize(dir);
+                if (relative.getNameCount() > MAX_DEPTH) throw new IOException("插件目录深度超过 16 层。");
+                if (++directoryCount > MAX_FILES + 1) throw new IOException("插件子目录超过 512 个。");
                 if (!dir.toRealPath().equals(dir) || attrs.isOther()) throw new IOException("插件包含链接目录：" + relative);
                 if (!relative.toString().isEmpty())
                     files.put(relative.toString().replace(java.io.File.separatorChar, '/') + "/", "directory");
@@ -66,11 +78,20 @@ final class PluginSnapshots {
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
                 Path relative = source.relativize(file);
                 if (!attrs.isRegularFile() || !file.toRealPath().equals(file)) throw new IOException("插件包含链接或特殊文件：" + relative);
+                if (++fileCount > MAX_FILES) throw new IOException("插件文件超过 512 个。");
+                long remaining = Math.min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - totalBytes);
+                if (attrs.size() > remaining) throw new IOException("插件超过单文件 16 MiB 或总计 32 MiB 上限。");
                 var hash = sha256();
-                try (var input = new java.security.DigestInputStream(
-                        Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS), hash)) {
-                    if (dest == null) input.transferTo(java.io.OutputStream.nullOutputStream());
-                    else Files.copy(input, dest.resolve(relative));
+                try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS);
+                        var output = dest == null ? java.io.OutputStream.nullOutputStream()
+                                : Files.newOutputStream(dest.resolve(relative), StandardOpenOption.CREATE_NEW)) {
+                    for (int count; (count = input.read(buffer, 0, (int) Math.min(buffer.length, remaining + 1))) != -1;) {
+                        if (count > remaining) throw new IOException("插件超过单文件 16 MiB 或总计 32 MiB 上限。");
+                        remaining -= count;
+                        totalBytes += count;
+                        hash.update(buffer, 0, count);
+                        output.write(buffer, 0, count);
+                    }
                 }
                 files.put(relative.toString().replace(java.io.File.separatorChar, '/'), HexFormat.of().formatHex(hash.digest()));
                 return FileVisitResult.CONTINUE;
@@ -83,6 +104,20 @@ final class PluginSnapshots {
             hash.update(digest.getBytes(StandardCharsets.US_ASCII));
         });
         return new Contents(HexFormat.of().formatHex(hash.digest()), files);
+    }
+
+    static byte[] readManifest(Path manifest) throws IOException {
+        if (Files.isRegularFile(manifest, LinkOption.NOFOLLOW_LINKS) && Files.size(manifest) <= MAX_FILE_BYTES) {
+            try (var input = Files.newInputStream(manifest, LinkOption.NOFOLLOW_LINKS)) {
+                byte[] bytes = input.readNBytes((int) MAX_FILE_BYTES + 1);
+                if (bytes.length <= MAX_FILE_BYTES) return bytes;
+            }
+        }
+        throw new IOException("插件清单必须为 16 MiB 内的普通文件。");
+    }
+
+    static String digest(byte[] bytes) {
+        return HexFormat.of().formatHex(sha256().digest(bytes));
     }
 
     private static MessageDigest sha256() {

@@ -90,9 +90,9 @@ public final class DurableConversation implements AutoCloseable {
      * ordering and keeps the later command queued until the current turn settles.
      */
     public void submit(ConversationRuntime.Request request) throws Exception {
-        var runtime = runtime(request);
         String runId = request.context().getRunId();
-        synchronized (runtime) {
+        synchronized (runtimes) {
+            var runtime = runtime(request);
             runtime.currentRun.compareAndSet(null, runId);
             var task = runtime.session.submit(runId, List.of(request.message()));
             watch(runtime, task, runId);
@@ -115,9 +115,9 @@ public final class DurableConversation implements AutoCloseable {
                 .collect(java.util.stream.Collectors.toSet());
         if (!needed.equals(answers.keySet()))
             throw new IllegalArgumentException("请确认本任务的每一项待审批操作。");
-        var runtime = runtime(request);
         String runId = request.context().getRunId();
-        synchronized (runtime) {
+        synchronized (runtimes) {
+            var runtime = runtime(request);
             runtime.currentRun.set(runId);
             AgentSession.Task task;
             if (pending.queued()) {
@@ -224,6 +224,14 @@ public final class DurableConversation implements AutoCloseable {
         return true;
     }
 
+    public boolean waitingInQueue(String runId) {
+        var lease = tasks.get(runId);
+        if (lease == null) return false;
+        var views = taskList(lease.runtime().session.log());
+        return views.stream().anyMatch(t -> t.commandId().equals(lease.task().commandId()) && t.queued())
+                && views.stream().anyMatch(t -> t.status().equals("suspended"));
+    }
+
     public boolean isActive() {
         return !tasks.isEmpty();
     }
@@ -231,16 +239,45 @@ public final class DurableConversation implements AutoCloseable {
     public void stop(String runId) {
         var lease = tasks.get(runId);
         if (lease == null) return;
-        lease.runtime().session.interrupt();
+        var runtime = lease.runtime();
+        var receipt = runtime.session.task(lease.task().commandId());
+        if (receipt.settled()) return;
+        if (receipt.runId() == null) {
+            var log = runtime.session.log();
+            new SessionInbox(log).locked(tx -> {
+                if (SessionTurns.read(log).started().contains(lease.task().commandId())) return false;
+                var queued = tx.snapshot().commands().stream()
+                        .filter(c -> c.id().equals(lease.task().commandId()))
+                        .findFirst()
+                        .orElse(null);
+                if (queued == null || tx.snapshot().rejected().containsKey(queued.id())) return false;
+                tx.reject(queued, "Caller stopped the queued task");
+                return true;
+            });
+            receipt = runtime.session.task(lease.task().commandId());
+            if (receipt.runId() == null || receipt.settled()) return;
+        }
+        runtime.browsers.stop(runId);
+        runtime.command.cancelRunning();
+        runtime.session.interrupt();
     }
 
     private SessionRuntime runtime(ConversationRuntime.Request request) throws Exception {
         String sessionId = request.context().getSessionId();
         synchronized (runtimes) {
-            var runtime = runtimes.get(sessionId);
+            String key = request.workspace().resolve(sessionId).toString();
+            var runtime = runtimes.get(key);
+            if (runtime != null && !Objects.equals(runtime.fingerprint, request.configFingerprint())) {
+                runtime.stale = true;
+                if (!leased(runtime)) {
+                    runtimes.remove(key);
+                    runtime.close();
+                    runtime = null;
+                }
+            }
             if (runtime == null || runtime.closed.get()) {
                 runtime = new SessionRuntime(request);
-                runtimes.put(sessionId, runtime);
+                runtimes.put(key, runtime);
             }
             return runtime;
         }
@@ -264,24 +301,25 @@ public final class DurableConversation implements AutoCloseable {
     }
 
     private void maybeClose(SessionRuntime runtime) {
-        if (runtime.closed.get()) return;
-        boolean leased = tasks.values().stream().anyMatch(value -> value.runtime() == runtime);
-        if (leased) return;
-        boolean actionable = taskList(runtime.session.log()).stream().anyMatch(TaskView::actionable);
-        if (actionable) return;
-        synchronized (runtime) {
-            if (runtime.closed.compareAndSet(false, true)) {
-                runtimes.remove(runtime.sessionId, runtime);
-                runtime.closeResources();
-            }
+        synchronized (runtimes) {
+            if (runtime.closed.get() || leased(runtime)) return;
+            if (!runtime.stale && taskList(runtime.session.log()).stream().anyMatch(TaskView::actionable)) return;
+            runtimes.remove(runtime.workspace.resolve(runtime.sessionId).toString(), runtime);
+            runtime.close();
         }
+    }
+
+    private boolean leased(SessionRuntime runtime) {
+        return tasks.values().stream().anyMatch(value -> value.runtime() == runtime);
     }
 
     @Override
     public void close() {
-        runtimes.values().forEach(SessionRuntime::close);
-        runtimes.clear();
-        tasks.clear();
+        synchronized (runtimes) {
+            runtimes.values().forEach(SessionRuntime::close);
+            runtimes.clear();
+            tasks.clear();
+        }
     }
 
     private static SessionInbox.Command inboxCommand(SessionLog log, String commandId) {
@@ -312,6 +350,9 @@ public final class DurableConversation implements AutoCloseable {
 
     private static Approval approvalFromCall(String id, ToolUseBlock call) {
         String name = call.getName();
+        if (!CONFIRMED_TOOLS.contains(name)) {
+            return new Approval(id, "plugin_tool", name, "", PluginToolApproval.preview(call.getInput()));
+        }
         if ("web_fetch".equals(name)) {
             return new Approval(id, name, "", "", text(call, "url"));
         }
@@ -420,6 +461,11 @@ public final class DurableConversation implements AutoCloseable {
         private final java.nio.file.Path workspace;
         private final HarnessAgent agent;
         private final AgentSession session;
+        private final local.jharness.memory.ProjectMemory memory;
+        private final ProjectCommand command;
+        private final local.jharness.browser.BrowserHostRegistry browsers;
+        private final String fingerprint;
+        private boolean stale;
         private final ProjectCheckpointStore checkpoints;
         private final TaskReportStore reports;
         private final ConversationEvents events;
@@ -430,26 +476,32 @@ public final class DurableConversation implements AutoCloseable {
 
         private SessionRuntime(ConversationRuntime.Request request) throws Exception {
             workspace = request.workspace();
+            fingerprint = request.configFingerprint();
+            browsers = request.browsers();
             sessionId = request.context().getSessionId();
             checkpoints = new ProjectCheckpointStore(request.workspace(), request.project());
             reports = new TaskReportStore(request.workspace());
             var toolkit = new Toolkit();
-            request.pluginTools().forEach(toolkit::registerTool);
             var projectTools = new ProjectTools(
                     request.project(),
+                    request.workspace(),
                     (operation, path, before, after, denied, action) -> checkpoints.run(
                             sessionId,
                             currentRun.get() == null ? "durable" : currentRun.get(),
                             operation,
                             path,
                             action));
+            for (var tool : request.pluginTools()) {
+                toolkit.registerTool(tool.isReadOnly() ? tool : new ConfirmedTool(tool, projectTools));
+            }
             browserApprovals.registerBrowser(toolkit,request,reports,currentRun::get);
             toolkit.registerTool(projectTools);
-            toolkit.registerTool(new ProjectCommand(
+            command = new ProjectCommand(
                     request.project(),
                     (operation, path, before, after, denied, action) -> action.get(),
                     reports,
-                    currentRun::get));
+                    currentRun::get);
+            toolkit.registerTool(command);
             toolkit.registerTool(new AcceptanceCriteriaTool(reports, currentRun::get));
             toolkit.registerTool(new ApprovedWeb((operation, path, before, after, denied, action) -> action.get()));
             if (request.automations() != null) {
@@ -474,7 +526,8 @@ public final class DurableConversation implements AutoCloseable {
                     (runId, type, data) -> listener.event(runId, type, data),
                     reports,
                     currentRun::set);
-            agent = ConversationRuntime.builder(request, toolkit)
+            memory = new local.jharness.memory.ProjectMemory(request.workspace());
+            agent = ConversationRuntime.builder(request, toolkit, memory)
                     .middleware(events)
                     .build();
             session = agent.session(request.context());
@@ -506,8 +559,11 @@ public final class DurableConversation implements AutoCloseable {
         }
 
         private void closeResources() {
+            command.close();
             subscription.dispose();
+            session.close();
             agent.close();
+            memory.close();
         }
     }
 
@@ -531,6 +587,16 @@ public final class DurableConversation implements AutoCloseable {
         public Mono<PermissionDecision> checkPermissions(
                 Map<String, Object> input, PermissionContextState context) {
             String name = delegate.getName();
+            if (!CONFIRMED_TOOLS.contains(name)) {
+                return Mono.just(PermissionDecision.ask("批准拟运行的外部插件工具"));
+            }
+            if ("web_fetch".equals(name)) {
+                try {
+                    SafeWebFetch.DEFAULT.validate(input.get("url") instanceof String url ? url : null);
+                } catch (java.io.IOException | IllegalArgumentException error) {
+                    return Mono.just(PermissionDecision.deny("无法读取网页：" + error.getMessage()));
+                }
+            }
             String prompt = name.equals("run_command")
                     ? "批准拟运行的项目命令"
                     : name.startsWith("web_")

@@ -10,6 +10,7 @@ import io.agentscope.core.skill.repository.FileSystemSkillRepository;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
@@ -77,7 +78,20 @@ public final class ConversationRuntime implements AutoCloseable {
             Path workspace, Path project, RuntimeContext context, Msg message, String task,
             Model model, Model auxiliary, boolean autoMemory, String permission,
             List<AgentTool> pluginTools, ExternalPluginManager pluginManager,
-            BrowserHostRegistry browsers, boolean browserVision, AutomationStore automations) {}
+            BrowserHostRegistry browsers, boolean browserVision, AutomationStore automations, String configFingerprint) {
+        public Request {
+            if (configFingerprint == null || configFingerprint.isBlank()) configFingerprint = "";
+        }
+
+        public Request(
+                Path workspace, Path project, RuntimeContext context, Msg message, String task,
+                Model model, Model auxiliary, boolean autoMemory, String permission,
+                List<AgentTool> pluginTools, ExternalPluginManager pluginManager,
+                BrowserHostRegistry browsers, boolean browserVision, AutomationStore automations) {
+            this(workspace, project, context, message, task, model, auxiliary, autoMemory, permission,
+                    pluginTools, pluginManager, browsers, browserVision, automations, "");
+        }
+    }
 
     private record Approval(
             String runId, DurableApprovalStore store, CompletableFuture<Boolean> decision,
@@ -114,9 +128,11 @@ public final class ConversationRuntime implements AutoCloseable {
         var command = new ProjectCommand(request.project(), requireApproval, reports, () -> runId);
         try {
             var toolkit = new Toolkit();
-            request.pluginTools().forEach(toolkit::registerTool);
+            for (var tool : request.pluginTools()) {
+                toolkit.registerTool(PluginToolApproval.forMode(tool, permission, requireApproval));
+            }
             var review = permission.equals("assist") ? new WriteReview(request.auxiliary(), request.task()) : null;
-            toolkit.registerTool(new ProjectTools(request.project(), (operation, path, before, after, deniedMessage, action) ->
+            toolkit.registerTool(new ProjectTools(request.project(), request.workspace(), (operation, path, before, after, deniedMessage, action) ->
                     executeWrite(runId, request.context().getSessionId(), permission, review, requireApproval,
                             checkpoints, operation, path, before, after, deniedMessage, action)));
             registerBrowser(toolkit,request,reports,() -> runId);
@@ -138,15 +154,24 @@ public final class ConversationRuntime implements AutoCloseable {
                     (eventRunId, type, data) -> listener.event(eventRunId, type, data),
                     reports,
                     ignored -> {});
-            var builder = builder(request, toolkit).middleware(events);
+            var memory = new ProjectMemory(request.workspace());
+            var builder = builder(request, toolkit, memory).middleware(events);
             execution.update(Flux.using(builder::build,
-                            agent -> agent.streamEvents(request.message(), request.context()), HarnessAgent::close)
+                            agent -> agent.streamEvents(request.message(), request.context()),
+                            agent -> {
+                                try {
+                                    agent.close();
+                                } finally {
+                                    memory.close();
+                                }
+                            })
                     .subscribeOn(Schedulers.boundedElastic())
                     .doFinally(signal -> {
                         request.browsers().stop(runId);
                         runs.remove(runId, execution);
                         cancelApprovals(runId);
                         command.close();
+                        memory.close();
                         listener.event(runId, "done", Map.of("status", signal.name()));
                     })
                     .subscribe(event -> events.publish(runId, event), error ->
@@ -174,9 +199,16 @@ public final class ConversationRuntime implements AutoCloseable {
     }
 
     static HarnessAgent.Builder builder(Request request, Toolkit toolkit) throws Exception {
+        return builder(request, toolkit, new ProjectMemory(request.workspace()));
+    }
+
+    static HarnessAgent.Builder builder(Request request, Toolkit toolkit, ProjectMemory memory) throws Exception {
         var builder = HarnessAgent.builder().name("JHarness").agentId(AGENT_ID)
                 .sysPrompt(request.permission().equals("create") ? PROMPT + PluginInstaller.INSTRUCTIONS : PROMPT).model(request.model()).workspace(request.workspace())
-                .filesystem(new LocalFilesystemSpec().project(request.project()))
+                .filesystem(new LocalFilesystemSpec()
+                        .project(request.project())
+                        .isolationScope(IsolationScope.GLOBAL)
+                        .sharedLocalWorkspace(true))
                 .sessionLogStore(store(request.workspace())).toolkit(toolkit)
                 .toolsConfig(allowedTools(request))
                 .disableFilesystemTools().disableShellTool().disableWebTools().enableTaskList()
@@ -185,7 +217,7 @@ public final class ConversationRuntime implements AutoCloseable {
                 .disableDefaultWorkspaceSkills()
                 .disableSubagents().disableDynamicSubagents().disableAtPathExpansion()
                 .maxIters(UNBOUNDED_STEPS);
-        new ProjectMemory(request.workspace()).configure(builder, request.auxiliary(), request.autoMemory());
+        memory.configure(builder, request.auxiliary(), request.autoMemory());
         for (String location : List.of("skills", ".agents/skills")) {
             Path directory = request.project().resolve(location);
             if (Files.isDirectory(directory) && directory.toRealPath().startsWith(request.project())) {
@@ -201,7 +233,7 @@ public final class ConversationRuntime implements AutoCloseable {
             Request request,
             TaskReportStore reports,
             Supplier<String> fallbackRunId) {
-        var filesystem = new LocalFilesystem(request.project(), true, 10);
+        var filesystem = new ArtifactFilesystem(request.project());
         toolkit.registerTool(new ArtifactDeliveryTool(filesystem, (runtime, artifact) -> {
             String sessionId = runtime == null
                     ? request.context().getSessionId()

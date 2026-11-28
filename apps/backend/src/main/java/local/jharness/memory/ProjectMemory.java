@@ -28,7 +28,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
-public final class ProjectMemory {
+public final class ProjectMemory implements AutoCloseable {
     private static final String SUMMARY = "MEMORY.md";
     private static final String DAILY_ROUTE = "memory/";
     private static final String EXTRACTION = MemoryFlushManager.DEFAULT_FLUSH_PROMPT + """
@@ -40,14 +40,28 @@ public final class ProjectMemory {
 
     private final Path workspace;
     private final Path ledgers;
-    private final WorkspaceManager manager;
     private final LocalFilesystem files;
+    private WorkspaceManager manager;
 
     public ProjectMemory(Path workspace) throws IOException {
         this.workspace = workspace;
         this.ledgers = Files.createDirectories(workspace.resolve("memory"));
         this.files = new LocalFilesystem(workspace, true, 4);
-        this.manager = new WorkspaceManager(workspace, files, null);
+    }
+
+    private synchronized WorkspaceManager manager() {
+        if (manager == null) {
+            manager = new WorkspaceManager(workspace, files, null);
+        }
+        return manager;
+    }
+
+    @Override
+    public synchronized void close() {
+        if (manager != null) {
+            manager.close();
+            manager = null;
+        }
     }
 
     public void configure(HarnessAgent.Builder builder, Model model, boolean autoMemory) {
@@ -55,17 +69,18 @@ public final class ProjectMemory {
                 .filesystemRoute(DAILY_ROUTE, new LocalFilesystem(ledgers, true, 4))
                 .disableMemoryHooks();
         if (!autoMemory) return;
+        WorkspaceManager activeManager = manager();
         var gate = new LocalPeriodicGate();
         PeriodicGate projectGate = (name, gap) -> gate.tryClaim(workspace + ":" + name, gap);
-        builder.middleware(new MemoryFlushMiddleware(manager, model, EXTRACTION,
+        builder.middleware(new MemoryFlushMiddleware(activeManager, model, EXTRACTION,
                 MemoryConfig.FlushTrigger.throttled(Duration.ofMinutes(10)), IsolationScope.USER, projectGate));
-        builder.middleware(new MemoryMaintenanceMiddleware(manager, new MemoryConsolidator(manager, model),
+        builder.middleware(new MemoryMaintenanceMiddleware(activeManager, new MemoryConsolidator(activeManager, model),
                 MemoryConfig.DEFAULT_DAILY_FILE_RETENTION_DAYS, MemoryConfig.DEFAULT_CONSOLIDATION_MIN_GAP,
                 IsolationScope.USER, projectGate));
     }
 
     public Map<String, Object> list(RuntimeContext context) throws IOException {
-        return Map.of("summary", manager.readMemoryMd(context), "daily", filenames(ledgers),
+        return Map.of("summary", manager().readMemoryMd(context), "daily", filenames(ledgers),
                 "archive", filenames(ledgers.resolve("archive")));
     }
 
@@ -84,12 +99,12 @@ public final class ProjectMemory {
 
     public String read(RuntimeContext context, String name, boolean archive) {
         if (!isDailyFile(name)) throw new IllegalArgumentException("无效的记忆文件名。");
-        return manager.readMemoryFileUtf8(context, DAILY_ROUTE + (archive ? "archive/" : "") + name);
+        return manager().readMemoryFileUtf8(context, DAILY_ROUTE + (archive ? "archive/" : "") + name);
     }
 
     public String search(RuntimeContext context, String query) {
         if (query.length() > 200) throw new IllegalArgumentException("记忆搜索最多 200 字符。");
-        return new MemorySearchTool(manager).memorySearch(context, query).getOutput().stream()
+        return new MemorySearchTool(manager()).memorySearch(context, query).getOutput().stream()
                 .filter(TextBlock.class::isInstance).map(TextBlock.class::cast).map(TextBlock::getText)
                 .findFirst().map(text -> text.length() > 16000 ? text.substring(0, 16000) + "\n[结果已截断]" : text)
                 .orElse("");
@@ -99,7 +114,7 @@ public final class ProjectMemory {
         if (!MemoryBackgroundTasks.awaitQuiescence(4, TimeUnit.SECONDS)) {
             throw new IOException("记忆正在整理，请稍后重试。");
         }
-        if (!manager.readMemoryMd(context).equals(expected)) {
+        if (!manager().readMemoryMd(context).equals(expected)) {
             throw new IOException("记忆已更新，请重新加载后再编辑。");
         }
         Path temporary = Files.createTempFile(workspace, "memory-summary-", ".tmp");

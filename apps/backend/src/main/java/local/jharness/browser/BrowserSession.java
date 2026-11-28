@@ -27,6 +27,11 @@ final class BrowserSession implements AutoCloseable {
     private volatile boolean awaitingCommit;
     volatile boolean manual, requested;
     volatile Runnable interrupt = () -> {};
+    private final java.util.concurrent.ExecutorService approvals = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "browser-approval");
+        thread.setDaemon(true);
+        return thread;
+    });
     private int step;
 
     BrowserSession(BrowserHostRegistry registry, String project, String session, String run,
@@ -58,6 +63,7 @@ final class BrowserSession implements AutoCloseable {
     }
     void cancel() {
         cancelled = true;
+        approvals.shutdownNow();
         cdp.cancelPending();
         synchronized (this) { notifyAll(); }
         interrupt.run();
@@ -100,6 +106,31 @@ final class BrowserSession implements AutoCloseable {
     private void require(String url) {
         if (!permitted(url,false)) throw new IllegalArgumentException("已阻止浏览器访问 " + url);
     }
+    private void decide(String url, boolean subframe, Consumer<Boolean> reply) {
+        if (!running()) return;
+        try {
+            Boolean known = subframe ? Boolean.valueOf(policy.permitsSubframe(url, mainFrame.path("url").asText())) : policy.fastPermit(url);
+            if (known != null) {
+                if (!known) facts.block(url);
+                reply.accept(known);
+            } else {
+                approvals.execute(() -> {
+                    boolean allowed = permitted(url, false);
+                    try {
+                        if (running()) reply.accept(allowed);
+                    } catch (RuntimeException error) {
+                        if (running()) throw error;
+                    }
+                });
+            }
+        } catch (IllegalArgumentException invalid) {
+            facts.block(url);
+            reply.accept(false);
+        } catch (java.util.concurrent.RejectedExecutionException stopped) {
+            if (running()) throw stopped;
+        }
+    }
+
     private void event(String method, JsonNode params) {
         if (closed) return;
         facts.event(method, params);
@@ -109,12 +140,10 @@ final class BrowserSession implements AutoCloseable {
         if ("Fetch.requestPaused".equals(method)) {
             String id = params.path("requestId").asText();
             String url = params.path("request").path("url").asText();
-            boolean allowed = false;
-            try { allowed = permitted(url,subframe); }
-            finally {
+            decide(url, subframe, allowed -> {
                 if (!closed) cdp.send(allowed ? "Fetch.continueRequest" : "Fetch.failRequest",
                         allowed ? Map.of("requestId",id) : Map.of("requestId",id,"errorReason","BlockedByClient"));
-            }
+            });
         } else if ("Page.frameNavigated".equals(method) && !params.path("frame").has("parentId")) {
             var frame = params.path("frame");
             if (frame.hasNonNull("id")) mainFrame = frame;
@@ -122,8 +151,11 @@ final class BrowserSession implements AutoCloseable {
             navigationRevision++;
             String url = frame.path("url").asText();
             if ("about:blank".equals(url)) facts.location(url,"");
-            else if (!permitted(url,false)) cdp.send("Page.navigate", Map.of("url","about:blank"));
-            else if (!frame.hasNonNull("unreachableUrl")) facts.location(url,"");
+            else decide(url, false, allowed -> {
+                if (frame.hasNonNull("id") && mainFrame != frame) return;
+                if (!allowed) cdp.send("Page.navigate", Map.of("url","about:blank"));
+                else if (!frame.hasNonNull("unreachableUrl")) facts.location(url,"");
+            });
         } else if (!subframe && !frameId.isEmpty()) {
             switch (method) {
                 case "Page.frameStartedLoading", "Page.frameStoppedLoading", "Page.navigatedWithinDocument" -> {
@@ -242,6 +274,7 @@ final class BrowserSession implements AutoCloseable {
     @Override public void close() {
         synchronized (host) {
             closed = true;
+            approvals.shutdownNow();
             boolean interrupted = Thread.interrupted();
             try {
                 if (cancelled) cdp.send("Page.stopLoading", Map.of());

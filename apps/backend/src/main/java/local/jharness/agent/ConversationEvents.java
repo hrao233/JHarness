@@ -5,10 +5,13 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.ExceedMaxItersEvent;
+import io.agentscope.core.event.ModelCallEndEvent;
 import io.agentscope.core.event.RequestStopEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
+import io.agentscope.core.event.ThinkingBlockDeltaEvent;
 import io.agentscope.core.event.ToolCallDeltaEvent;
 import io.agentscope.core.event.ToolCallStartEvent;
+import io.agentscope.core.event.ToolProgressEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.event.ToolResultStartEvent;
 import io.agentscope.core.event.ToolResultTextDeltaEvent;
@@ -38,6 +41,11 @@ final class ConversationEvents implements MiddlewareBase {
     private List<ToolSignature> lastToolSignature;
     private int consecutiveRepeats;
     private String stopReason;
+    private long inputTokens;
+    private long outputTokens;
+    private long cachedTokens;
+    private long reasoningTokens;
+    private int modelCalls;
 
     private record ToolSignature(String name, Map<String, Object> input) {}
 
@@ -88,8 +96,36 @@ final class ConversationEvents implements MiddlewareBase {
     void publish(String runId, AgentEvent event) {
         if (event instanceof ExceedMaxItersEvent e) {
             phase(runId, e.getCurrentIter(), "summary");
+        } else if (event instanceof ThinkingBlockDeltaEvent e) {
+            if (e.getDelta() != null && !e.getDelta().isEmpty()) {
+                emit.event(runId, "thinking",
+                        Map.of("delta", e.getDelta(),
+                                "replyId", e.getReplyId() == null ? "" : e.getReplyId()));
+            }
         } else if (event instanceof TextBlockDeltaEvent e) {
             emit.event(runId, "text", Map.of("delta", e.getDelta(), "replyId", e.getReplyId()));
+        } else if (event instanceof ModelCallEndEvent e) {
+            if (e.getUsage() != null) {
+                var usage = e.getUsage();
+                inputTokens += usage.getInputTokens();
+                outputTokens += usage.getOutputTokens();
+                cachedTokens += usage.getCachedTokens();
+                reasoningTokens += usage.getReasoningTokens();
+                modelCalls++;
+                var payload = new java.util.LinkedHashMap<String, Object>();
+                payload.put("replyId", e.getReplyId() == null ? "" : e.getReplyId());
+                payload.put("stepInputTokens", usage.getInputTokens());
+                payload.put("stepOutputTokens", usage.getOutputTokens());
+                payload.put("stepCachedTokens", usage.getCachedTokens());
+                payload.put("stepReasoningTokens", usage.getReasoningTokens());
+                payload.put("inputTokens", inputTokens);
+                payload.put("outputTokens", outputTokens);
+                payload.put("cachedTokens", cachedTokens);
+                payload.put("reasoningTokens", reasoningTokens);
+                payload.put("totalTokens", inputTokens + outputTokens);
+                payload.put("modelCalls", modelCalls);
+                emit.event(runId, "usage", Map.copyOf(payload));
+            }
         } else if (event instanceof ToolCallStartEvent e) {
             emit.event(runId, "tool-start",
                     Map.of("toolId", e.getToolCallId(), "name", e.getToolCallName()));
@@ -99,6 +135,12 @@ final class ConversationEvents implements MiddlewareBase {
         } else if (event instanceof ToolResultStartEvent e) {
             emit.event(runId, "tool-execution",
                     Map.of("toolId", e.getToolCallId(), "name", e.getToolCallName()));
+        } else if (event instanceof ToolProgressEvent e) {
+            String delta = e.getText();
+            if (delta != null && !delta.isEmpty()) {
+                emit.event(runId, "tool-progress",
+                        Map.of("toolId", e.getToolCallId(), "delta", delta));
+            }
         } else if (event instanceof ToolResultTextDeltaEvent e) {
             emit.event(runId, "tool-output",
                     Map.of("toolId", e.getToolCallId(), "delta", e.getDelta()));
@@ -127,6 +169,11 @@ final class ConversationEvents implements MiddlewareBase {
             lastToolSignature = null;
             consecutiveRepeats = 0;
             stopReason = null;
+            inputTokens = 0;
+            outputTokens = 0;
+            cachedTokens = 0;
+            reasoningTokens = 0;
+            modelCalls = 0;
         }
     }
 

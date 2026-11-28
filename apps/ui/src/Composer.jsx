@@ -335,6 +335,7 @@ export function ApprovalCard({ item, decide, openBrowser, dismiss, disabled, dis
   const takeover = item.operation === 'browser_takeover';
   const origin = item.operation === 'browser_origin';
   const command = item.operation === 'run_command';
+  const pluginTool = item.operation === 'plugin_tool';
   const plugin = item.operation === 'install_plugin';
   const web = item.operation === 'web_fetch' || item.operation === 'web_search';
   const automation = item.operation === 'automation_create'
@@ -345,7 +346,7 @@ export function ApprovalCard({ item, decide, openBrowser, dismiss, disabled, dis
   return <div className="approval-card" role={!dismiss && children === undefined ? 'alert' : undefined}>
     <div className="approval-title"><ShieldAlert size={18}/><strong>{command ? '运行 PowerShell 命令'
       : takeover ? '人工接管浏览器' : origin ? '访问外部站点'
-      : plugin ? '安装并启用工具插件'
+      : pluginTool ? '运行外部插件工具' : plugin ? '安装并启用工具插件'
       : automation ? (item.operation === 'automation_create' ? '创建定时自动任务'
         : item.operation === 'automation_update' ? '更新定时自动任务' : '删除定时自动任务')
       : web ? (item.operation === 'web_search' ? '搜索网页' : '读取网页')
@@ -353,15 +354,16 @@ export function ApprovalCard({ item, decide, openBrowser, dismiss, disabled, dis
       {item.path && <code>{item.path}</code>}</div>
     {dismiss && <p className="muted">{interruption}清除记录只会将其从此处移除。</p>}
     {takeover && openBrowser && <button type="button" onClick={openBrowser}>打开内置浏览器</button>}
-    {command || web || plugin || automation || origin || takeover ? <>
+    {command || web || plugin || pluginTool || automation || origin || takeover ? <>
       {!dismiss && <div>{command ? '命令以当前 Windows 用户权限运行，可以访问项目目录之外的资源。'
         : origin ? '批准后，本会话可继续读取和操作此来源的网页。'
         : takeover ? '请在内置浏览器完成以下操作，再继续任务。'
+        : pluginTool ? '批准后，外部插件将以当前用户权限运行并接收以下参数。'
         : plugin ? '批准后仅在当前项目启用此版本。插件副本以当前 Windows 用户权限运行。'
         : automation ? '批准后将在当前项目更新自动任务配置；已启用任务会在桌面应用运行期间按计划触发。'
         : '批准后，下面的地址或搜索内容将用于发起网络请求。'}</div>}
       <pre className="approval-command" tabIndex={0}
-        aria-label={command ? 'PowerShell 命令' : plugin ? '插件启动配置' : automation ? '自动任务配置' : '网络请求'}>{item.after}</pre>
+        aria-label={command ? 'PowerShell 命令' : pluginTool ? '插件工具参数 JSON' : plugin ? '插件启动配置' : automation ? '自动任务配置' : '网络请求'}>{item.after}</pre>
     </> : <details><summary>查看变更内容</summary>
       {!!item.before && <pre className="before">{item.before}</pre>}
       <pre className="after">{item.after || '（移除选中的原文）'}</pre>

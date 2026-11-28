@@ -186,8 +186,7 @@ export function Conversation({ items, sessionId, children, status, copy, quote, 
                 : <small>{item.url}</small>;
             })()}</div>
           : item.role === 'tool'
-          ? <details className="tool" key={item.id || index}><summary><FileText size={15}/>{item.name}<small>{item.status}</small></summary>
-            {item.args && <pre>{item.args}</pre>}{item.output && <pre>{item.output}</pre>}</details>
+          ? <ToolRecord key={item.id || index} item={item}/>
           : <Message key={sessionId + ':' + index} item={item} turn={turn}
             bookmark={saved.find(value => value.sessionId === sessionId && (value.messageId
               ? value.messageId === item.id : value.turn === turn && value.role === item.role && value.text === item.text))}
@@ -199,6 +198,25 @@ export function Conversation({ items, sessionId, children, status, copy, quote, 
     {!!prompts.length && !atBottom && <button className="latest" title="跳到最新消息" aria-label="跳到最新消息"
       onClick={goBottom}><ArrowDown size={17}/></button>}
   </div>;
+}
+
+function ToolRecord({ item }) {
+  const [open, setOpen] = useState(false);
+  const autoOpened = useRef(false);
+  const shownOutput = item.output || item.liveOutput || '';
+
+  useEffect(() => {
+    if (!autoOpened.current && item.name === 'run_command' && item.status === '执行中' && item.liveOutput) {
+      autoOpened.current = true;
+      setOpen(true);
+    }
+  }, [item.name, item.status, item.liveOutput]);
+
+  return <details className="tool" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary><FileText size={15}/>{item.name}<small>{item.status}</small></summary>
+    {item.args && <pre>{item.args}</pre>}
+    {shownOutput && <pre>{shownOutput}</pre>}
+  </details>;
 }
 
 function Message({ item, turn, bookmark, copy, quote, onSave, onFork, openLink, canSave }) {
@@ -218,7 +236,11 @@ function Message({ item, turn, bookmark, copy, quote, onSave, onFork, openLink, 
   return <article className={'message ' + (user ? 'message-user' : 'message-assistant')}
     data-prompt={user ? turn : undefined} data-message-id={item.id} data-turn={turn}
     aria-label={user ? '用户消息 ' + turn : '助手回复'}>
-    <div className={user ? 'user-msg' : 'assistant-msg'}>
+    {!user && item.thinking && <details className="thinking-block" open={!item.text || undefined}>
+      <summary>思考过程</summary>
+      <pre>{item.thinking}</pre>
+    </details>}
+    {(user || item.text) && <div className={user ? 'user-msg' : 'assistant-msg'}>
       {user ? renderUserText(item.text, openLink) : <Markdown remarkPlugins={[remarkGfm]}
         components={{
           a: ({ href, children }) => {
@@ -230,7 +252,7 @@ function Message({ item, turn, bookmark, copy, quote, onSave, onFork, openLink, 
           },
           img: () => null
         }}>{item.text}</Markdown>}
-    </div>
+    </div>}
     <div className="message-actions">
       <button type="button" aria-label={copied ? '已复制' : '复制消息'} title={copied ? '已复制' : '复制消息'}
         onClick={copyMessage}>{copied ? <Check size={15}/> : <Copy size={15}/>}</button>

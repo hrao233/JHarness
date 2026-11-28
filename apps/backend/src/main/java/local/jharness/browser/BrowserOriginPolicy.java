@@ -158,15 +158,26 @@ public final class BrowserOriginPolicy {
                 || (full && origin.equals(origin(mainUrl))));
     }
 
-    synchronized boolean permits(String url) {
+    synchronized Boolean fastPermit(String url) {
         String origin = origin(url);
         if (declined.contains(origin)) return false;
         if (full || alreadyApproved(origin)) return true;
-        if (!ask.test(origin, url)) {
-            declined.add(origin);
-            return false;
+        return null;
+    }
+
+    private final Object approvalLock = new Object();
+
+    boolean permits(String url) {
+        Boolean known = fastPermit(url);
+        if (known != null) return known;
+        synchronized (approvalLock) {
+            if (Thread.currentThread().isInterrupted()) return false;
+            known = fastPermit(url);
+            if (known != null) return known;
+            String origin = origin(url);
+            boolean allow = ask.test(origin, url);
+            synchronized (this) { (allow ? approved : declined).add(origin); }
+            return allow;
         }
-        approved.add(origin);
-        return true;
     }
 }

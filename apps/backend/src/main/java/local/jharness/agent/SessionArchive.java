@@ -51,6 +51,14 @@ public final class SessionArchive {
             long sourceSeq,
             long createdAt) {}
 
+    public record TokenUsage(
+            long inputTokens,
+            long outputTokens,
+            long cachedTokens,
+            long reasoningTokens,
+            long totalTokens,
+            int modelCalls) {}
+
     public record ContextSnapshot(
             String sessionId,
             long asOfSeq,
@@ -59,6 +67,7 @@ public final class SessionArchive {
             int checkpointCount,
             int pendingInteractions,
             int uncertainToolCalls,
+            TokenUsage tokenUsage,
             RequestSnapshot lastRequest,
             BranchSource branch) {}
 
@@ -86,6 +95,11 @@ public final class SessionArchive {
         long asOf = log.head().seq();
         int compactions = 0;
         int checkpoints = 0;
+        long inputTokens = 0;
+        long outputTokens = 0;
+        long cachedTokens = 0;
+        long reasoningTokens = 0;
+        int modelCalls = 0;
         Map<String, Object> latestRequest = null;
         long latestRequestSeq = 0;
         BranchSource branch = null;
@@ -93,6 +107,15 @@ public final class SessionArchive {
             switch (event.type()) {
                 case "compaction/end" -> compactions++;
                 case "state/checkpoint", "migration/baseline" -> checkpoints++;
+                case "model/end" -> {
+                    modelCalls++;
+                    if (event.data().get("usage") instanceof Map<?, ?> usage) {
+                        inputTokens += number(usage.get("inputTokens"));
+                        outputTokens += number(usage.get("outputTokens"));
+                        cachedTokens += number(usage.get("cachedTokens"));
+                        reasoningTokens += number(usage.get("reasoningTokens"));
+                    }
+                }
                 case "request/prepared" -> {
                     latestRequest = event.data();
                     latestRequestSeq = event.seq();
@@ -125,6 +148,13 @@ public final class SessionArchive {
                         .pending(log)
                         .size(),
                 projection.uncertainToolCalls().size(),
+                new TokenUsage(
+                        inputTokens,
+                        outputTokens,
+                        cachedTokens,
+                        reasoningTokens,
+                        inputTokens + outputTokens,
+                        modelCalls),
                 requestSnapshot(latestRequestSeq, latestRequest),
                 branch);
     }

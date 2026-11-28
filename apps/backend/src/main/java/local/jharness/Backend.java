@@ -10,6 +10,7 @@ import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.model.GenerateOptions;
@@ -53,6 +54,7 @@ public final class Backend {
     private final ObjectMapper json = new ObjectMapper();
     private final PrintStream protocol;
     private final Object executionLock = new Object();
+    private final java.util.Set<String> durableRuns = new java.util.HashSet<>();
     private final Map<String, String> executingSessions = new java.util.HashMap<>();
     private final Map<String, String> rerunningSessions = new java.util.HashMap<>();
     private final Object bookmarkLock = new Object();
@@ -66,12 +68,12 @@ public final class Backend {
     private final DurableConversation durableConversations =
             new DurableConversation(this::event, Backend::describe, conversations);
 
-    private record ChatMessage(String id, String role, String text, String timestamp, int turn) {}
+    private record ChatMessage(String id, String role, String text, String thinking, String timestamp, int turn) {}
     private record Bookmark(String id, String projectId, String sessionId, String messageId,
             int turn, String role, String text) {}
     private record SearchMatch(String projectId, String sessionId, String messageId, String excerpt) {}
 
-    private Backend(PrintStream protocol, Path dataDirectory) {
+    Backend(PrintStream protocol, Path dataDirectory) {
         this.protocol = protocol;
         this.dataDirectory = dataDirectory;
         this.browsers = new local.jharness.browser.BrowserHostRegistry(dataDirectory);
@@ -105,16 +107,20 @@ public final class Backend {
                 }
             }
         } finally {
-            conversations.close();
-            durableConversations.close();
-            browsers.close();
-            projectPlugins.values().forEach(ExternalPluginManager::close);
-            externalPlugins.close();
+            closeResources();
             workers.shutdownNow();
         }
     }
 
-    private void handle(JsonNode request) {
+    void closeResources() {
+        conversations.close();
+        durableConversations.close();
+        browsers.close();
+        projectPlugins.values().forEach(ExternalPluginManager::close);
+        externalPlugins.close();
+    }
+
+    void handle(JsonNode request) {
         String id = request.path("id").asText();
         JsonNode params = request.path("params");
         try {
@@ -130,10 +136,21 @@ public final class Backend {
                 case "ping" -> Map.of("version", "0.1.0");
                 case "testModel" -> testModel(params);
                 case "history" -> history(params);
-                case "memoryList" -> projectMemory(params).list(memoryContext());
-                case "memoryRead" -> projectMemory(params).read(memoryContext(), required(params, "name"),
-                        params.path("archive").asBoolean());
-                case "memorySearch" -> projectMemory(params).search(memoryContext(), required(params, "query"));
+                case "memoryList" -> {
+                    try (var memory = projectMemory(params)) {
+                        yield memory.list(memoryContext());
+                    }
+                }
+                case "memoryRead" -> {
+                    try (var memory = projectMemory(params)) {
+                        yield memory.read(memoryContext(), required(params, "name"), params.path("archive").asBoolean());
+                    }
+                }
+                case "memorySearch" -> {
+                    try (var memory = projectMemory(params)) {
+                        yield memory.search(memoryContext(), required(params, "query"));
+                    }
+                }
                 case "memoryUpdate" -> updateMemory(params);
                 case "searchSessions" -> searchSessions(params);
                 case "listBookmarks" -> listBookmarks();
@@ -218,8 +235,12 @@ public final class Backend {
             String text = user && message.getMetadata() != null
                     && message.getMetadata().get("jharnessDisplay") instanceof String display
                     ? display : message.getTextContent();
+            String thinking = user ? "" : message.getContentBlocks(ThinkingBlock.class).stream()
+                    .map(ThinkingBlock::getThinking)
+                    .filter(java.util.Objects::nonNull)
+                    .collect(java.util.stream.Collectors.joining());
             history.add(new ChatMessage(message.getId(), user ? "user" : "assistant", text,
-                    message.getTimestamp(), turn));
+                    thinking, message.getTimestamp(), turn));
         }
         return history;
     }
@@ -353,7 +374,14 @@ public final class Backend {
         synchronized (executionLock) {
             if (rerunningSessions.containsKey(key) || rerunningSessions.containsValue(run))
                 throw new IllegalStateException("正在本地重跑命令，请稍后再试。");
+            boolean queue = method.equals("chat") && "durable".equals(params.path("permission").asText());
+            for (var active : executingSessions.entrySet()) {
+                if (active.getValue().equals(key) && !(queue && durableRuns.contains(active.getKey()))
+                        && !(method.equals("resumeTask") && durableConversations.waitingInQueue(active.getKey())))
+                    throw new IllegalStateException("当前会话已有任务正在执行，请稍后再试。");
+            }
             if (executingSessions.putIfAbsent(run, key) != null) throw new IllegalStateException("任务已启动。");
+            if (queue || !method.equals("chat")) durableRuns.add(run);
         }
         try {
             return switch (method) {
@@ -362,7 +390,7 @@ public final class Backend {
                 default -> reconcileTask(params);
             };
         } catch (Exception error) {
-            synchronized (executionLock) { executingSessions.remove(run, key); }
+            synchronized (executionLock) { executingSessions.remove(run, key); durableRuns.remove(run); }
             throw error;
         }
     }
@@ -453,7 +481,17 @@ public final class Backend {
     }
 
     private boolean reconcileTask(JsonNode params) throws Exception {
-        var log = ConversationRuntime.openSession(workspace(params), context(params));
+        String turn = identifier(params, "turnId");
+        var decisions = answers(params);
+        var request = request(params, "durable", false);
+        var log = ConversationRuntime.openSession(request.workspace(), request.context());
+        var task = DurableConversation.taskList(log).stream().filter(t -> t.turnId().equals(turn))
+                .findFirst().orElseThrow(() -> new IllegalArgumentException("找不到待核对任务。"));
+        var head = log.head();
+        if (!task.actionable() || !task.uncertain() || (head.owner() != null && head.leaseUntil() > System.currentTimeMillis()))
+            throw new IllegalStateException("当前任务不可核对或仍持有写入租约。");
+        if (!task.approvals().stream().map(DurableConversation.Approval::id).collect(java.util.stream.Collectors.toSet()).equals(decisions.keySet()))
+            throw new IllegalArgumentException("请确认全部待审批操作。");
         var outcomes = new LinkedHashMap<String, ToolResultBlock>();
         for (var entry : params.path("outcomes").properties()) {
             String toolCallId = entry.getKey();
@@ -477,12 +515,10 @@ public final class Backend {
                                             .build())
                             .withState(success ? ToolResultState.SUCCESS : ToolResultState.ERROR));
         }
-        if (outcomes.isEmpty()) throw new IllegalArgumentException("没有可核对的工具操作。");
+        if (outcomes.isEmpty() || !task.uncertainCalls().stream().map(DurableConversation.UncertainCall::id)
+                .collect(java.util.stream.Collectors.toSet()).equals(outcomes.keySet())) throw new IllegalArgumentException("没有可核对的工具操作。");
         SessionRecovery.reconcile(log, outcomes, "user_verified_after_interruption");
-        durableConversations.resume(
-                request(params, "durable", false),
-                identifier(params, "turnId"),
-                answers(params));
+        durableConversations.resume(request, turn, decisions);
         return true;
     }
 
@@ -552,6 +588,8 @@ public final class Backend {
     }
 
     private Map<String, Boolean> answers(JsonNode params) {
+        if (params.has("answers") && !params.path("answers").isObject())
+            throw new IllegalArgumentException("审批选择无效。");
         var answers = new LinkedHashMap<String, Boolean>();
         for (var entry : params.path("answers").properties()) {
             if (!entry.getValue().isBoolean())
@@ -585,10 +623,20 @@ public final class Backend {
         var localIds = local.list().stream().map(ExternalPluginManager.Status::id).collect(java.util.stream.Collectors.toSet());
         var names = tools.stream().map(tool -> tool.getName()).collect(java.util.stream.Collectors.toSet());
         tools.addAll(externalPlugins.tools(localIds, names));
+        var config = new ArrayList<String>();
+        config.add(project.toString());
+        for (String field : List.of("provider", "baseUrl", "model", "key", "effort", "serviceTier"))
+            config.add(params.path(field).asText(""));
+        boolean vision = !params.path("provider").asText().equals("deepseek") || params.path("model").asText().equals("deepseek-flash");
+        config.add(Boolean.toString(vision));
+        config.add(Boolean.toString(autoMemory));
+        tools.stream().map(tool -> tool.getName() + ":" + ExternalPluginManager.toolVersion(tool)).sorted().forEach(config::add);
+        String fingerprint = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(json.writeValueAsBytes(config)));
         return new ConversationRuntime.Request(workspace(params), project, runtimeContext, message,
                 task, model, auxiliary, autoMemory, permission, List.copyOf(tools), local, browsers,
-                !params.path("provider").asText().equals("deepseek") || params.path("model").asText().equals("deepseek-flash"),
-                automations);
+                vision,
+                automations, fingerprint);
     }
 
     private List<DurableApprovalStore.ApprovalRecord> listApprovals(JsonNode params) throws Exception {
@@ -643,7 +691,9 @@ public final class Backend {
             }
             String text = params.path("text").asText();
             if (text.length() > 25000) throw new IllegalArgumentException("项目记忆最多 25,000 字符。");
-            projectMemory(params).update(memoryContext(), params.path("expected").asText(), text);
+            try (var memory = projectMemory(params)) {
+                memory.update(memoryContext(), params.path("expected").asText(), text);
+            }
             return true;
         });
     }
@@ -667,19 +717,19 @@ public final class Backend {
         }
         var options = GenerateOptions.builder();
         String id;
+        URI base = URI.create(deepseek ? params.path("baseUrl").asText("https://api.deepseek.com") : required(params, "baseUrl"));
+        if (!("https".equals(base.getScheme()) || "http".equals(base.getScheme())) || base.getHost() == null
+                || base.getUserInfo() != null || base.getQuery() != null || base.getFragment() != null)
+            throw new IllegalArgumentException("请输入有效的 HTTP 或 HTTPS Base URL。");
+        context.baseUrl(base.toString());
         if (deepseek) {
             id = "deepseek:" + required(params, "model");
-            context.baseUrl(params.path("baseUrl").asText("https://api.deepseek.com"));
             if (!List.of("default", "none", "low", "high", "max").contains(effort)) {
                 throw new IllegalArgumentException("无效的 DeepSeek 推理强度。");
             }
             if (reviewer || !effort.equals("default")) context.enableThinking(!reviewer && !effort.equals("none"));
         } else {
-            URI base = URI.create(required(params, "baseUrl"));
-            if (!List.of("https", "http").contains(base.getScheme()) || base.getHost() == null
-                    || base.getUserInfo() != null || base.getQuery() != null || base.getFragment() != null) {
-                throw new IllegalArgumentException("请输入有效的 HTTP 或 HTTPS Base URL。");
-            }
+            context.endpointPath("/chat/completions");
             id = "openai:" + required(params, "model");
             context.baseUrl(base.toString()).endpointPath("/chat/completions");
             if (!List.of("default", "none", "minimal", "low", "medium", "high", "xhigh", "max").contains(effort)) {
@@ -749,7 +799,7 @@ public final class Backend {
 
     private void event(String runId, String type, Object data) {
         if ("done".equals(type)) browsers.finished(runId);
-        if ("done".equals(type)) synchronized (executionLock) { executingSessions.remove(runId); }
+        if ("done".equals(type)) synchronized (executionLock) { executingSessions.remove(runId); durableRuns.remove(runId); }
         send(Map.of("event", type, "runId", runId, "data", data));
     }
 

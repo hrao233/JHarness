@@ -402,6 +402,162 @@ class ConversationRuntimeContextTest {
         assertEquals(400L, snapshot.tokenUsage().totalTokens());
     }
 
+    @Test
+    void supportsPlanModeWriteBlockingAtPathExpansionClaudeFallbackAndReadOnlyExploreSubagent()
+            throws Exception {
+        Path project = Files.createDirectories(tempDir.resolve("phase2-project")).toRealPath();
+        Path workspace = Files.createDirectories(tempDir.resolve("phase2-workspace")).toRealPath();
+        // No AGENTS.md -> CLAUDE.md fallback should activate
+        Files.writeString(project.resolve("CLAUDE.md"), "CONVENTION_FROM_CLAUDE_MD_42");
+        Files.writeString(project.resolve("README.md"), "PROJECT_README_INLINE_BODY");
+        Files.writeString(project.resolve(".env"), "SECRET_ENV_VALUE=never_leak");
+        Files.createDirectories(project.resolve("src"));
+        Files.writeString(project.resolve("src/Hello.java"), "public class Hello { String tag = \"EXPLORE_TARGET_77\"; }\n");
+
+        List<String> mainTexts = new CopyOnWriteArrayList<>();
+        List<String> subagentSteps = new CopyOnWriteArrayList<>();
+        List<String> planModePrompts = new CopyOnWriteArrayList<>();
+        List<String> deniedResults = new CopyOnWriteArrayList<>();
+
+        Model planAndExploreModel = new Model() {
+            @Override
+            public String getModelName() {
+                return "phase2-test-model";
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(
+                    List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                String flat = flattenMessages(messages);
+                boolean isExplorer = flat.contains("只读代码探索子代理");
+                if (isExplorer) {
+                    boolean alreadySearched = messages.stream()
+                            .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                            .anyMatch(tr -> "search_text".equals(tr.getName()));
+                    if (!alreadySearched) {
+                        Map<String, Object> args = Map.of("query", "EXPLORE_TARGET_77");
+                        return Flux.just(ChatResponse.builder()
+                                .content(List.of(new ToolUseBlock(
+                                        "sub-search-1",
+                                        "search_text",
+                                        args,
+                                        "{\"query\":\"EXPLORE_TARGET_77\"}",
+                                        Map.of())))
+                                .build());
+                    }
+                    return Flux.just(ChatResponse.builder()
+                            .content(List.of(TextBlock.builder()
+                                    .text("SUBAGENT_INTERNAL_FINDING: src/Hello.java:1")
+                                    .build()))
+                            .build());
+                }
+
+                planModePrompts.add(flat);
+                long toolResultsCount = messages.stream()
+                        .mapToLong(m -> m.getContentBlocks(ToolResultBlock.class).size())
+                        .sum();
+                if (toolResultsCount == 0) {
+                    // Attempt mutating create_file (must be DENIED in plan mode), plan_write, and agent_spawn(explore)
+                    var blockedWrite = new ToolUseBlock(
+                            "call-blocked-1",
+                            "create_file",
+                            Map.of("path", "forbidden.txt", "content", "nope"),
+                            "{\"path\":\"forbidden.txt\",\"content\":\"nope\"}",
+                            Map.of());
+                    var planWrite = new ToolUseBlock(
+                            "call-plan-1",
+                            "plan_write",
+                            Map.of("content", "# Implementation Plan\n1. Inspect Hello.java\n"),
+                            "{\"content\":\"# Implementation Plan\\n1. Inspect Hello.java\\n\"}",
+                            Map.of());
+                    var spawnExplore = new ToolUseBlock(
+                            "call-explore-1",
+                            "agent_spawn",
+                            Map.of("agent_id", "explore", "task", "Find EXPLORE_TARGET_77"),
+                            "{\"agent_id\":\"explore\",\"task\":\"Find EXPLORE_TARGET_77\"}",
+                            Map.of());
+                    return Flux.just(ChatResponse.builder()
+                            .content(List.of(blockedWrite, planWrite, spawnExplore))
+                            .build());
+                }
+
+                messages.stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .filter(tr -> "call-blocked-1".equals(tr.getId()))
+                        .forEach(tr -> deniedResults.add(tr.getState().name()));
+                return Flux.just(ChatResponse.builder()
+                        .content(List.of(TextBlock.builder().text("规划完成，已汇总探索结论。").build()))
+                        .build());
+            }
+        };
+
+        RuntimeContext planCtx = RuntimeContext.builder()
+                .userId("local")
+                .sessionId("session-plan-1")
+                .runId("run-plan-1")
+                .build();
+        var done = new java.util.concurrent.CompletableFuture<Void>();
+        try (var runtime = new ConversationRuntime(
+                        (runId, type, data) -> {
+                            if ("text".equals(type) && data instanceof Map<?, ?> m) {
+                                mainTexts.add(String.valueOf(m.get("delta")));
+                            } else if ("subagent-step".equals(type) && data instanceof Map<?, ?> m) {
+                                subagentSteps.add(String.valueOf(m.get("name")));
+                            } else if ("done".equals(type)) {
+                                done.complete(null);
+                            }
+                        },
+                        Throwable::getMessage);
+                var browsers = new BrowserHostRegistry(tempDir);
+                var plugins = new ExternalPluginManager(tempDir.resolve("plugins"))) {
+            var req = new ConversationRuntime.Request(
+                    workspace,
+                    project,
+                    planCtx,
+                    Msg.builder()
+                            .role(MsgRole.USER)
+                            .content(TextBlock.builder()
+                                    .text("请结合 @README.md 和 @.env 制定计划。")
+                                    .build())
+                            .build(),
+                    "请结合 @README.md 和 @.env 制定计划。",
+                    planAndExploreModel,
+                    planAndExploreModel,
+                    false,
+                    "plan",
+                    List.of(),
+                    plugins,
+                    browsers,
+                    false,
+                    null);
+            runtime.start(req);
+            done.get(15, java.util.concurrent.TimeUnit.SECONDS);
+        }
+
+        // 1. Mutating create_file was deterministically DENIED and file was NOT created
+        assertFalse(Files.exists(project.resolve("forbidden.txt")));
+        assertEquals(List.of("DENIED"), deniedResults);
+
+        // 2. plan_write persisted plans/PLAN.md in workspace, readable via ProjectTools.read_file("plans/PLAN.md")
+        assertTrue(Files.isRegularFile(workspace.resolve("plans/PLAN.md")));
+        var projectTools = new ProjectTools(project, workspace, null);
+        ToolResultBlock planRead = projectTools.read("plans/PLAN.md", null, null);
+        assertEquals("SUCCESS", planRead.getState().name());
+        assertTrue(((TextBlock) planRead.getOutput().get(0)).getText().contains("# Implementation Plan"));
+
+        // 3. CLAUDE.md fallback + @README.md expanded + @.env strictly blocked!
+        String firstPrompt = planModePrompts.get(0);
+        assertTrue(firstPrompt.contains("CONVENTION_FROM_CLAUDE_MD_42"), firstPrompt);
+        assertTrue(firstPrompt.contains("PROJECT_README_INLINE_BODY"), firstPrompt);
+        assertFalse(firstPrompt.contains("SECRET_ENV_VALUE"), firstPrompt);
+        assertTrue(firstPrompt.contains("PLAN MODE is active"), firstPrompt);
+
+        // 4. Explore subagent ran search_text, reported subagent-step, and did NOT leak internal text to main stream
+        assertTrue(subagentSteps.contains("search_text"), subagentSteps.toString());
+        assertFalse(String.join("", mainTexts).contains("SUBAGENT_INTERNAL_FINDING"));
+        assertTrue(planModePrompts.get(1).contains("SUBAGENT_INTERNAL_FINDING"));
+    }
+
     private static String flattenMessages(List<Msg> messages) {
         List<String> parts = new ArrayList<>();
         for (Msg msg : messages) {

@@ -94,17 +94,8 @@ final class ConversationEvents implements MiddlewareBase {
     }
 
     void publish(String runId, AgentEvent event) {
-        if (event instanceof ExceedMaxItersEvent e) {
-            phase(runId, e.getCurrentIter(), "summary");
-        } else if (event instanceof ThinkingBlockDeltaEvent e) {
-            if (e.getDelta() != null && !e.getDelta().isEmpty()) {
-                emit.event(runId, "thinking",
-                        Map.of("delta", e.getDelta(),
-                                "replyId", e.getReplyId() == null ? "" : e.getReplyId()));
-            }
-        } else if (event instanceof TextBlockDeltaEvent e) {
-            emit.event(runId, "text", Map.of("delta", e.getDelta(), "replyId", e.getReplyId()));
-        } else if (event instanceof ModelCallEndEvent e) {
+        boolean fromSubagent = event.getSource() != null && !event.getSource().isBlank();
+        if (event instanceof ModelCallEndEvent e) {
             if (e.getUsage() != null) {
                 var usage = e.getUsage();
                 inputTokens += usage.getInputTokens();
@@ -126,6 +117,25 @@ final class ConversationEvents implements MiddlewareBase {
                 payload.put("modelCalls", modelCalls);
                 emit.event(runId, "usage", Map.copyOf(payload));
             }
+            return;
+        }
+        if (fromSubagent) {
+            if (event instanceof ToolCallStartEvent e) {
+                emit.event(runId, "subagent-step",
+                        Map.of("source", event.getSource(), "name", e.getToolCallName()));
+            }
+            return;
+        }
+        if (event instanceof ExceedMaxItersEvent e) {
+            phase(runId, e.getCurrentIter(), "summary");
+        } else if (event instanceof ThinkingBlockDeltaEvent e) {
+            if (e.getDelta() != null && !e.getDelta().isEmpty()) {
+                emit.event(runId, "thinking",
+                        Map.of("delta", e.getDelta(),
+                                "replyId", e.getReplyId() == null ? "" : e.getReplyId()));
+            }
+        } else if (event instanceof TextBlockDeltaEvent e) {
+            emit.event(runId, "text", Map.of("delta", e.getDelta(), "replyId", e.getReplyId()));
         } else if (event instanceof ToolCallStartEvent e) {
             emit.event(runId, "tool-start",
                     Map.of("toolId", e.getToolCallId(), "name", e.getToolCallName()));

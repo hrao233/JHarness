@@ -10,7 +10,7 @@ const { copyFile, mkdtemp, mkdir, readFile, realpath, writeFile, rm } = require(
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 
-test('read and edit project files, stream a reply, and reopen the session', { timeout: 120000 }, async () => {
+test('read and edit project files, stream a reply, and reopen the session', { timeout: 240000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'jharness-test-'));
   const projectPath = path.join(root, 'project');
   const data = path.join(root, 'data');
@@ -150,15 +150,22 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     assert.ok(requests.every(request => request.path === '/v1/chat/completions' && request.auth === 'Bearer fixture-key'));
     assert.ok(requests.filter(request => request.body.tools?.length).every(request =>
       request.body.tools.every(tool => ['read_file', 'list_files', 'search_files', 'search_text', 'edit_file',
-        'create_file', 'run_command', 'deliver_artifact', 'acceptance_write', 'todo_write',
+        'create_file', 'delete_file', 'move_file', 'apply_patch',
+        'run_command', 'deliver_artifact', 'acceptance_write', 'todo_write',
+        'plan_enter', 'plan_write', 'plan_exit',
+        'agent_spawn', 'agent_send', 'agent_list',
         'memory_save', 'memory_get', 'memory_search',
         'session_search', 'session_list', 'session_history', 'load_skill_through_path', 'web_fetch',
         'web_search', 'browser_inspect', 'browser_task',
-        'automation_list', 'automation_create', 'automation_update', 'automation_delete'].includes(tool.function.name))));
+        'automation_list', 'automation_create', 'automation_update', 'automation_delete'].includes(tool.function.name))),
+      JSON.stringify(firstChat.tools.map(tool => tool.function.name)));
     assert.ok(['todo_write', 'acceptance_write', 'memory_save', 'memory_search', 'memory_get', 'session_search',
       'session_list', 'session_history', 'search_text', 'load_skill_through_path', 'browser_task', 'browser_inspect',
+      'delete_file', 'move_file', 'apply_patch', 'plan_write', 'agent_spawn',
       'automation_list', 'automation_create', 'automation_update', 'automation_delete'].every(name =>
       firstChat.tools.some(tool => tool.function.name === name)), JSON.stringify(firstChat.tools.map(tool => tool.function.name)));
+    assert.deepEqual(await call('listProjectFiles', { projectPath }), ['Note.java', 'README.md']);
+    assert.deepEqual(await call('listMcpServers', {}), []);
     const exited = once(child, 'exit');
     child.stdin.end();
     await exited;

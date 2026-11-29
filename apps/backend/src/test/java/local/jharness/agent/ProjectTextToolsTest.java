@@ -91,4 +91,59 @@ class ProjectTextToolsTest {
                     java.io.IOException.class, () -> ProjectTools.resolveVisiblePath(project, reserved), reserved);
         }
     }
+
+    @Test
+    void supportsFuzzyEditReplaceAllAutoParentCreateDeleteMoveAndGlobRegexSearch() throws Exception {
+        var tools = new ProjectTools(project, (op, path, before, after, denied, action) -> action.get());
+
+        // 1. create_file auto-creates missing parent directories and supports > 64 KiB up to 1 MiB
+        assertEquals("SUCCESS", tools.create("src/main/java/demo/App.java", """
+                package demo;
+
+                public class App {
+                    public int compute(int x) {
+                        if (x > 0) {
+                            return x + 1;   \s
+                        }
+                        return 0;
+                    }
+                }
+                """).getState().name());
+        assertEquals("SUCCESS", tools.create("docs/large.md", "a".repeat(120_000)).getState().name());
+
+        // 2. Fuzzy indentation + trailing-whitespace match preserves original 8-space base indentation
+        String editOut = output(tools.edit(
+                "src/main/java/demo/App.java",
+                "  if (x > 0) {\n    return x + 1;\n  }",
+                "  if (x >= 0) {\n    return x + 2;\n  }",
+                false));
+        assertTrue(editOut.contains("空白容错匹配"));
+        String updatedJava = Files.readString(project.resolve("src/main/java/demo/App.java"));
+        assertTrue(updatedJava.contains("        if (x >= 0) {\n            return x + 2;\n        }"));
+
+        // 3. replace_all replaces multiple matches while default mode rejects ambiguity
+        Files.writeString(project.resolve("repeat.txt"), "token = old\nkeep\ntoken = old\n");
+        assertEquals("ERROR", tools.edit("repeat.txt", "token = old", "token = new", false).getState().name());
+        assertEquals("SUCCESS", tools.edit("repeat.txt", "token = old", "token = new", true).getState().name());
+        assertEquals("token = new\nkeep\ntoken = new\n", Files.readString(project.resolve("repeat.txt")));
+
+        // 4. Deep search_files (> 7 levels) + glob patterns + regex/glob search_text
+        Path deepDir = project.resolve("a/b/c/d/e/f/g/h/i/j");
+        Files.createDirectories(deepDir);
+        Files.writeString(deepDir.resolve("DeepServiceTest.java"), "public class DeepServiceTest { void check42() {} }\n");
+        String globHits = output(tools.search("**/*Test.java", null));
+        assertTrue(globHits.replace('\\', '/').contains("a/b/c/d/e/f/g/h/i/j/DeepServiceTest.java"));
+
+        String regexHits = output(tools.searchText("check\\d+\\(\\)", ".", true, "**/*.java"));
+        assertTrue(regexHits.contains("DeepServiceTest.java:1 "));
+        assertFalse(regexHits.contains("repeat.txt"));
+        assertEquals("ERROR", tools.searchText("[unclosed", ".", true, null).getState().name());
+
+        // 5. move_file & delete_file
+        assertEquals("SUCCESS", tools.move("repeat.txt", "moved/nested/renamed.txt").getState().name());
+        assertFalse(Files.exists(project.resolve("repeat.txt")));
+        assertTrue(Files.exists(project.resolve("moved/nested/renamed.txt")));
+        assertEquals("SUCCESS", tools.delete("moved/nested/renamed.txt").getState().name());
+        assertFalse(Files.exists(project.resolve("moved/nested/renamed.txt")));
+    }
 }

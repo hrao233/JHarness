@@ -67,7 +67,9 @@ export function NavigationPanel({ panel, close, projects, project, bookmarks, op
   const pluginProject = globalPlugins || !project ? null : project.id;
   const [pluginListing, setPluginListing] = useState(null);
   const externalPlugins = pluginListing?.scope === pluginProject ? pluginListing.plugins : [];
+  const mcpServers = pluginListing?.scope === pluginProject ? (pluginListing.mcp || []) : [];
   const [pluginBusy, setPluginBusy] = useState('');
+  const [mcpForm, setMcpForm] = useState({ id: '', transport: 'stdio', command: '', args: '', url: '', prefixToolNames: true });
   const [checkpoints, setCheckpoints] = useState(null);
   const [checkpointDetail, setCheckpointDetail] = useState(null);
   const [checkpointBusy, setCheckpointBusy] = useState('');
@@ -115,9 +117,10 @@ export function NavigationPanel({ panel, close, projects, project, bookmarks, op
     const read = panel === 'plugins'
       ? Promise.all([
         project ? api.projectParts(project.id) : Promise.resolve([]),
-        api.externalPlugins(pluginProject)
-      ]).then(([parts, plugins]) => {
-        if (live) setPluginListing({ scope: pluginProject, plugins });
+        api.externalPlugins(pluginProject),
+        api.mcpServers ? api.mcpServers(pluginProject) : Promise.resolve([])
+      ]).then(([parts, plugins, mcp]) => {
+        if (live) setPluginListing({ scope: pluginProject, plugins, mcp });
         return parts;
       })
       : api.review(project.id);
@@ -313,6 +316,45 @@ export function NavigationPanel({ panel, close, projects, project, bookmarks, op
     setError('');
     try {
       await api.uninstallExternalPlugin(plugin.id, pluginProject);
+      setRevision(value => value + 1);
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setPluginBusy('');
+    }
+  }
+
+  async function saveMcpServer(event) {
+    event.preventDefault();
+    setPluginBusy('mcp-save');
+    setError('');
+    try {
+      await api.saveMcpServer({
+        id: mcpForm.id.trim(),
+        name: mcpForm.id.trim(),
+        transport: mcpForm.transport,
+        command: mcpForm.command.trim(),
+        args: mcpForm.args.trim(),
+        url: mcpForm.url.trim(),
+        prefixToolNames: mcpForm.prefixToolNames,
+        enabled: true
+      }, pluginProject);
+      setMcpForm({ id: '', transport: 'stdio', command: '', args: '', url: '', prefixToolNames: true });
+      setRevision(value => value + 1);
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setPluginBusy('');
+    }
+  }
+
+  async function mcpAction(kind, server) {
+    setPluginBusy('mcp:' + server.id);
+    setError('');
+    try {
+      if (kind === 'toggle') await api.setMcpServer(server.id, !server.enabled, pluginProject);
+      else if (kind === 'test') await api.testMcpServer(server.id, pluginProject);
+      else if (kind === 'remove') await api.removeMcpServer(server.id, pluginProject);
       setRevision(value => value + 1);
     } catch (failure) {
       setError(errorText(failure));
@@ -1266,6 +1308,59 @@ export function NavigationPanel({ panel, close, projects, project, bookmarks, op
           {plugin.diagnostics && <details><summary>插件诊断</summary><pre>{plugin.diagnostics}</pre></details>}
         </div>)}
         {externalPlugins.length === 0 && <p className="muted">尚未显式安装外部工具插件。</p>}
+        <div className="side-label">MCP 服务（Model Context Protocol）</div>
+        <details className="mcp-add">
+          <summary className="secondary"><Plus size={14}/>添加 MCP 服务</summary>
+          <form className="automation-create mcp-form" onSubmit={saveMcpServer}>
+            <div className="mcp-row">
+              <input maxLength={48} required placeholder="服务 ID（如 filesystem）" aria-label="MCP 服务标识"
+                value={mcpForm.id} onChange={event => setMcpForm(prev => ({ ...prev, id: event.target.value }))}/>
+              <select aria-label="MCP 传输方式" value={mcpForm.transport}
+                onChange={event => setMcpForm(prev => ({ ...prev, transport: event.target.value }))}>
+                <option value="stdio">stdio 本地进程</option>
+                <option value="http">Streamable HTTP</option>
+                <option value="sse">HTTP SSE</option>
+              </select>
+            </div>
+            {mcpForm.transport === 'stdio' ? <>
+              <input maxLength={512} required placeholder="启动命令（如 npx 或 python）" aria-label="MCP 启动命令"
+                value={mcpForm.command} onChange={event => setMcpForm(prev => ({ ...prev, command: event.target.value }))}/>
+              <input maxLength={512} placeholder="启动参数，空格分隔（如 -y @modelcontextprotocol/server-filesystem .）" aria-label="MCP 启动参数"
+                value={mcpForm.args} onChange={event => setMcpForm(prev => ({ ...prev, args: event.target.value }))}/>
+            </> : <input maxLength={512} required placeholder="服务地址（如 http://127.0.0.1:3000/mcp）" aria-label="MCP 服务地址"
+              value={mcpForm.url} onChange={event => setMcpForm(prev => ({ ...prev, url: event.target.value }))}/>}
+            <div className="mcp-row">
+              <label className="check-row"><input type="checkbox" checked={mcpForm.prefixToolNames}
+                onChange={event => setMcpForm(prev => ({ ...prev, prefixToolNames: event.target.checked }))}/>自动添加服务名前缀防止重名</label>
+              <button type="submit" className="primary" disabled={!!pluginBusy || !mcpForm.id.trim()}>保存并连接</button>
+            </div>
+          </form>
+        </details>
+        {mcpServers.map(server => <div className="external-plugin mcp-server" key={server.id}>
+          <div className="external-plugin-head">
+            <span className="menu-copy">
+              <strong>{server.name || server.id}</strong>
+              <small>{server.transport.toUpperCase()} · {server.transport === 'stdio'
+                ? [server.command, ...(server.args || [])].join(' ')
+                : server.url}</small>
+            </span>
+            <button type="button" className="secondary" disabled={!!pluginBusy}
+              onClick={() => mcpAction('test', server)}><RefreshCw size={14}/>重连</button>
+            <button type="button" className="secondary" disabled={!!pluginBusy}
+              aria-pressed={server.enabled} onClick={() => mcpAction('toggle', server)}>
+              <Power size={15}/>{server.enabled ? (server.connected ? '已连接' : '已启用') : '已停用'}
+            </button>
+            <button type="button" className="secondary" aria-label={'移除 MCP 服务 ' + server.id}
+              disabled={!!pluginBusy} onClick={() => mcpAction('remove', server)}><Trash2 size={15}/></button>
+          </div>
+          {!!server.tools?.length && <div className="plugin-tools">
+            {server.tools.map(tool => <code key={tool.name} title={tool.description || tool.name}>
+              {tool.name}{tool.readOnly ? ' · 只读' : ''}
+            </code>)}
+          </div>}
+          {server.error && <p className="error-text" role="alert">{server.error}</p>}
+        </div>)}
+        {mcpServers.length === 0 && <p className="muted">尚未配置 MCP 服务。</p>}
       </div>
     </>}
     {panel === 'review' && <>

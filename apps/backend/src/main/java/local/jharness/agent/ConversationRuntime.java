@@ -15,6 +15,7 @@ import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.session.WorkspaceSessionLogStore;
+import io.agentscope.harness.agent.tool.AgentSpawnTool;
 import io.agentscope.harness.agent.tool.ArtifactDeliveryTool;
 import io.agentscope.harness.agent.tools.ToolsConfig;
 import java.io.IOException;
@@ -48,9 +49,11 @@ public final class ConversationRuntime implements AutoCloseable {
     private static final String PROMPT = """
             你是 JHarness 的本地项目助手。用用户的语言回复，优先给出简洁、可以核查的答案。
             回答有关项目的问题时，先读取相关文件。引用你实际查到的项目相对路径。
-            你可以浏览所选项目，并在用户要求修改时编辑或创建项目文件。编辑前先读取原文。
-            用 search_text 查找代码内容。需要 3 个以上步骤的任务先用 todo_write 建立计划，
-            并在执行过程中及时更新每一步状态。
+            你可以浏览所选项目，并在用户要求修改时使用 edit_file、create_file、delete_file、move_file 或多文件补丁 apply_patch。编辑前先读取原文。
+            用 search_files（支持 **/*.java 等 glob）查找文件，用 search_text（支持 regex 与 glob 过滤）查找代码内容。
+            当需要跨多个目录或大量文件做深入代码调研时，优先用 agent_spawn(agent_id="explore", task=...) 委派只读探索子代理（可并行调用），避免大量中间文件内容挤占主对话上下文。
+            当处于规划模式（PLAN MODE）时，仅使用只读工具或 explore 子代理调查代码，用 plan_write 将结构化实施方案保存到 plans/PLAN.md，并在回复中向用户清晰说明方案；不要尝试修改文件或运行命令。
+            需要 3 个以上步骤的任务先用 todo_write 建立计划，并在执行过程中及时更新每一步状态。
             需求包含明确验收条件时，用 acceptance_write 记录可测试的标准。你只能提出标准，
             不能自行宣称标准已经通过；最终状态由用户绑定可重复命令证据后核验。
             用户明确要求记住信息时，用 memory_save 保存可复用的项目事实。回顾之前的决定时，
@@ -111,7 +114,7 @@ public final class ConversationRuntime implements AutoCloseable {
     public void start(Request request) throws Exception {
         String runId = request.context().getRunId();
         String permission = request.permission();
-        if (!List.of("ask", "assist", "full", "create").contains(permission)) {
+        if (!List.of("ask", "assist", "full", "create", "plan").contains(permission)) {
             throw new IllegalArgumentException("无效的审批模式。");
         }
         var approvalStore = approvalStore(request.workspace());
@@ -132,9 +135,56 @@ public final class ConversationRuntime implements AutoCloseable {
                 toolkit.registerTool(PluginToolApproval.forMode(tool, permission, requireApproval));
             }
             var review = permission.equals("assist") ? new WriteReview(request.auxiliary(), request.task()) : null;
-            toolkit.registerTool(new ProjectTools(request.project(), request.workspace(), (operation, path, before, after, deniedMessage, action) ->
-                    executeWrite(runId, request.context().getSessionId(), permission, review, requireApproval,
-                            checkpoints, operation, path, before, after, deniedMessage, action)));
+            toolkit.registerTool(new ProjectTools(request.project(), request.workspace(), new ApprovedOperation() {
+                @Override
+                public ToolResultBlock run(
+                        String operation,
+                        String path,
+                        String before,
+                        String after,
+                        String deniedMessage,
+                        Supplier<ToolResultBlock> action) {
+                    return executeWrite(
+                            runId,
+                            request.context().getSessionId(),
+                            permission,
+                            review,
+                            requireApproval,
+                            checkpoints,
+                            operation,
+                            path,
+                            before,
+                            after,
+                            deniedMessage,
+                            List.of(new ProjectCheckpointStore.Target(path, !"delete_file".equals(operation))),
+                            action);
+                }
+
+                @Override
+                public ToolResultBlock runBatch(
+                        String operation,
+                        String displayPath,
+                        String before,
+                        String after,
+                        String deniedMessage,
+                        List<ProjectCheckpointStore.Target> targets,
+                        Supplier<ToolResultBlock> action) {
+                    return executeWrite(
+                            runId,
+                            request.context().getSessionId(),
+                            permission,
+                            review,
+                            requireApproval,
+                            checkpoints,
+                            operation,
+                            displayPath,
+                            before,
+                            after,
+                            deniedMessage,
+                            targets,
+                            action);
+                }
+            }));
             registerBrowser(toolkit,request,reports,() -> runId);
             toolkit.registerTool(command);
             if (permission.equals("create")) {
@@ -156,8 +206,15 @@ public final class ConversationRuntime implements AutoCloseable {
                     ignored -> {});
             var memory = new ProjectMemory(request.workspace());
             var builder = builder(request, toolkit, memory).middleware(events);
-            execution.update(Flux.using(builder::build,
-                            agent -> agent.streamEvents(request.message(), request.context()),
+            var execContext = withSubagentDefaults(request.context());
+            execution.update(Flux.using(() -> {
+                                var built = builder.build();
+                                if (permission.equals("plan")) {
+                                    built.enterPlanMode(execContext);
+                                }
+                                return built;
+                            },
+                            agent -> agent.streamEvents(request.message(), execContext),
                             agent -> {
                                 try {
                                     agent.close();
@@ -203,6 +260,7 @@ public final class ConversationRuntime implements AutoCloseable {
     }
 
     static HarnessAgent.Builder builder(Request request, Toolkit toolkit, ProjectMemory memory) throws Exception {
+        ExplorationSubagents.register(toolkit, request);
         var builder = HarnessAgent.builder().name("JHarness").agentId(AGENT_ID)
                 .sysPrompt(request.permission().equals("create") ? PROMPT + PluginInstaller.INSTRUCTIONS : PROMPT).model(request.model()).workspace(request.workspace())
                 .filesystem(new LocalFilesystemSpec()
@@ -211,11 +269,13 @@ public final class ConversationRuntime implements AutoCloseable {
                         .sharedLocalWorkspace(true))
                 .sessionLogStore(store(request.workspace())).toolkit(toolkit)
                 .toolsConfig(allowedTools(request))
-                .disableFilesystemTools().disableShellTool().disableWebTools().enableTaskList()
+                .disableFilesystemTools().disableShellTool().disableSubagents().disableDynamicSubagents().disableWebTools().enableTaskList()
+                .enablePlanMode()
                 .compaction(CompactionConfig.builder().flushBeforeCompact(request.autoMemory())
                         .model(request.autoMemory() ? request.auxiliary() : request.model()).build())
                 .disableDefaultWorkspaceSkills()
-                .disableSubagents().disableDynamicSubagents().disableAtPathExpansion()
+                .disableAtPathExpansion()
+                .middleware(new ProjectContextMiddleware(request.project(), request.workspace(), request.permission()))
                 .maxIters(UNBOUNDED_STEPS);
         memory.configure(builder, request.auxiliary(), request.autoMemory());
         for (String location : List.of("skills", ".agents/skills")) {
@@ -250,10 +310,16 @@ public final class ConversationRuntime implements AutoCloseable {
 
     static ToolsConfig allowedTools(Request request) {
         var names = new ArrayList<>(List.of("list_files", "read_file", "search_files", "search_text", "edit_file",
-                "create_file", "run_command", "browser_task", "browser_inspect", "deliver_artifact", "acceptance_write",
+                "create_file", "delete_file", "move_file", "apply_patch", "run_command", "browser_task", "browser_inspect",
+                "deliver_artifact", "acceptance_write",
+                "plan_enter", "plan_write", "plan_exit",
+                "agent_spawn", "agent_send", "agent_list",
                 "memory_save", "memory_get", "memory_search",
                 "session_search", "session_list", "session_history", "load_skill_through_path", "web_fetch",
                 "automation_list", "automation_create", "automation_update", "automation_delete"));
+        if (request.permission().equals("plan")) {
+            names.remove("plan_exit");
+        }
         if (request.permission().equals("create")) names.add("install_plugin");
         request.pluginTools().forEach(tool -> names.add(tool.getName()));
         String tavilyKey = System.getenv("TAVILY_API_KEY");
@@ -262,6 +328,14 @@ public final class ConversationRuntime implements AutoCloseable {
         config.setStrictAllow(true);
         config.setAllow(names);
         return config;
+    }
+
+    static RuntimeContext withSubagentDefaults(RuntimeContext context) {
+        return RuntimeContext.builder(context)
+                .put(AgentSpawnTool.CTX_EXPOSE_TO_USER, false)
+                .put(AgentSpawnTool.CTX_FORCE_SYNC, true)
+                .put(AgentSpawnTool.CTX_FORCE_SYNC_TIMEOUT_SECONDS, 180)
+                .build();
     }
 
     private static WorkspaceSessionLogStore store(Path workspace) {
@@ -357,10 +431,11 @@ public final class ConversationRuntime implements AutoCloseable {
             String before,
             String after,
             String deniedMessage,
+            List<ProjectCheckpointStore.Target> targets,
             Supplier<ToolResultBlock> action) {
         if (!isRunning(runId)) return ToolResultBlock.error(deniedMessage);
         Supplier<ToolResultBlock> checkpointed =
-                () -> checkpoints.run(sessionId, runId, operation, path, action);
+                () -> checkpoints.runBatch(sessionId, runId, operation, targets, action);
         if (permission.equals("full")) return checkpointed.get();
         if (review != null) {
             listener.event(runId, "review", Map.of("path", path, "decision", "PENDING"));

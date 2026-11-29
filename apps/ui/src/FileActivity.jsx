@@ -3,7 +3,9 @@ import { ChevronRight, FolderSearch } from 'lucide-react';
 
 const actions = new Map([
   ['read_file', '读文件'], ['list_files', '列目录'],
-  ['search_files', '搜索文件名'], ['search_text', '搜索文本']
+  ['search_files', '搜索文件名'], ['search_text', '搜索文本'],
+  ['agent_spawn', '子代理探索'], ['agent_send', '追问子代理'], ['agent_list', '查看子代理'],
+  ['plan_write', '保存实施方案'], ['plan_enter', '进入规划模式']
 ]);
 const states = {
   SUCCESS: '成功', ERROR: '失败', INTERRUPTED: '已中断', DENIED: '已拒绝',
@@ -33,8 +35,8 @@ export function groupFileActivity(rows) {
 function target(call) {
   try {
     const args = JSON.parse(call.args);
-    const label = args.query || args.path;
-    return typeof label === 'string' ? label : '';
+    const label = args.task || args.message || args.query || args.path || args.agent_id;
+    return typeof label === 'string' ? label.replace(/\s+/g, ' ').trim().slice(0, 90) : '';
   } catch {
     // Arguments may arrive in several stream events.
     return '';
@@ -44,6 +46,7 @@ function target(call) {
 function ActivityCall({ call, onInspect }) {
   const [open, setOpen] = useState(false);
   const label = target(call);
+  const outputText = call.output || call.liveOutput || '';
   return <div className="activity-call">
     <button type="button" className="activity-row" aria-expanded={open}
       onClick={() => { onInspect(); setOpen(!open); }}>
@@ -53,8 +56,8 @@ function ActivityCall({ call, onInspect }) {
     </button>
     {open && <div className="activity-detail">
       {call.args && <pre aria-label="调用参数">{call.args}</pre>}
-      {call.output && <pre aria-label="工具输出" tabIndex={0}>{call.output}</pre>}
-      {!call.args && !call.output && <span>暂无参数或输出</span>}
+      {outputText && <pre aria-label="工具输出" tabIndex={0}>{outputText}</pre>}
+      {!call.args && !outputText && <span>暂无参数或输出</span>}
     </div>}
   </div>;
 }

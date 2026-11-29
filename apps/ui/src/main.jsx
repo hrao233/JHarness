@@ -289,6 +289,15 @@ function App() {
               text: event !== 'text' ? data.text : (!item.text || data.replyId === item.replyId) ? item.text + data.delta : data.delta }
             : value);
         }
+        if (event === 'subagent-step') {
+          const targetIndex = previous.findLastIndex(item => item.role === 'tool'
+            && item.runId === current.id && ['agent_spawn', 'agent_send'].includes(item.name)
+            && ['待执行', '执行中', 'RUNNING'].includes(item.status));
+          if (targetIndex < 0) return previous;
+          return previous.map((item, i) => i === targetIndex
+            ? { ...item, liveOutput: ((item.liveOutput ? item.liveOutput + '\n' : '') + '· ' + data.name).slice(-4000) }
+            : item);
+        }
         if (event === 'tool-start') {
           return [...previous, { role: 'tool', id: current.id + ':' + step + ':' + data.toolId, toolId: data.toolId,
             runId: current.id, name: data.name, status: '待执行', args: '', output: '', liveOutput: '' }];
@@ -376,6 +385,24 @@ function App() {
       const entries = await api.attach(project.id, kind);
       if (selection.current === target) appendParts(entries);
     } catch (error) { setNotice(errText(error)); }
+  }
+
+  async function pasteImage(payload) {
+    if (!project || run || loading) return;
+    const target = selection.current;
+    try {
+      const entry = await api.pasteImage(project.id, payload);
+      if (entry && selection.current === target) appendParts([entry]);
+    } catch (error) { setNotice(errText(error)); }
+  }
+
+  async function loadProjectFiles(projectId) {
+    if (!projectId || !api?.projectFiles) return [];
+    try {
+      return await api.projectFiles(projectId);
+    } catch {
+      return [];
+    }
   }
 
   async function copy(text) {
@@ -731,7 +758,8 @@ function App() {
           sendBlocked={!!rerunning || !!task || taskPending || !!taskError} run={run} send={send} stop={stop}
           canSteer={!!run && perm === 'durable' && !parts.length} queueTask={queueTask}
           parts={parts} remove={part => setParts(previous => previous.filter(value => value !== part))}
-          attach={attach} availableParts={availableParts} loadParts={loadParts} addPart={part => appendParts([part])}
+          attach={attach} pasteImage={pasteImage} loadProjectFiles={loadProjectFiles}
+          availableParts={availableParts} loadParts={loadParts} addPart={part => appendParts([part])}
           permission={perm} setPermission={setPerm} models={data.models} modelId={modelId} model={model}
           defaultModelId={data.defaultModelId} effort={effectiveEffort} setEffort={setEffort} fast={effectiveFast} setFast={setFast}
           selectModel={id => { setModelId(id); setEffort(''); setFast(false); }} settings={() => setShowSettings(true)}/>

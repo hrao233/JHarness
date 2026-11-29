@@ -33,6 +33,11 @@ public final class ProjectCheckpointStore {
 
     public record Snapshot(boolean exists, String text, String hash) {}
 
+    public record Target(String relativePath, boolean expectAfterExists) {}
+
+    private static final java.util.Set<String> TRACKED_OPERATIONS = java.util.Set.of(
+            "edit_file", "create_file", "delete_file", "move_file", "apply_patch");
+
     public record Checkpoint(
             String id,
             String sessionId,
@@ -124,55 +129,91 @@ public final class ProjectCheckpointStore {
             String operation,
             String relativePath,
             Supplier<ToolResultBlock> action) {
+        return runBatch(
+                sessionId,
+                runId,
+                operation,
+                List.of(new Target(relativePath, !"delete_file".equals(operation))),
+                action);
+    }
+
+    public ToolResultBlock runBatch(
+            String sessionId,
+            String runId,
+            String operation,
+            List<Target> targets,
+            Supplier<ToolResultBlock> action) {
+        if (targets == null || targets.isEmpty()) {
+            throw new IllegalArgumentException("检查点缺少目标文件。");
+        }
         synchronized (lock) {
-            String id = UUID.randomUUID().toString();
-            Path file = safeFile(relativePath);
-            Checkpoint record;
-            long now = nextTimestamp();
-            record = new Checkpoint(
-                    id,
-                    sessionId,
-                    runId,
-                    operation,
-                    relativePath,
-                    now,
-                    now,
-                    Status.RUNNING,
-                    snapshot(file),
-                    new Snapshot(false, "", ""));
-            save(record);
+            record PendingRecord(Target target, Path file, Checkpoint record) {}
+            var pending = new ArrayList<PendingRecord>(targets.size());
+            for (Target target : targets) {
+                Path file = safeFile(target.relativePath());
+                long now = nextTimestamp();
+                var record = new Checkpoint(
+                        UUID.randomUUID().toString(),
+                        sessionId,
+                        runId,
+                        operation,
+                        target.relativePath(),
+                        now,
+                        now,
+                        Status.RUNNING,
+                        snapshot(file),
+                        new Snapshot(false, "", ""));
+                save(record);
+                pending.add(new PendingRecord(target, file, record));
+            }
             ToolResultBlock result;
-            Snapshot after;
+            var afterSnapshots = new ArrayList<Snapshot>(pending.size());
             try {
                 result = action.get();
-                after = snapshot(file);
-                if ("SUCCESS".equals(result.getState().name()) && !after.exists())
-                    throw new IllegalStateException("写入完成后找不到文件，检查点无法用于恢复。");
+                boolean succeeded = "SUCCESS".equals(result.getState().name());
+                for (PendingRecord item : pending) {
+                    Snapshot after = snapshot(item.file());
+                    if (succeeded && item.target().expectAfterExists() && !after.exists()) {
+                        throw new IllegalStateException("写入完成后找不到文件，检查点无法用于恢复。");
+                    }
+                    if (succeeded && !item.target().expectAfterExists() && after.exists()) {
+                        throw new IllegalStateException("删除或移动完成后原路径仍存在文件，检查点状态异常。");
+                    }
+                    afterSnapshots.add(after);
+                }
             } catch (RuntimeException error) {
-                save(new Checkpoint(
-                        record.id(),
-                        record.sessionId(),
-                        record.runId(),
-                        record.operation(),
-                        record.path(),
-                        record.createdAt(),
-                        System.currentTimeMillis(),
-                        Status.ERROR,
-                        record.before(),
-                        new Snapshot(false, "", "")));
+                long failedAt = System.currentTimeMillis();
+                for (PendingRecord item : pending) {
+                    save(new Checkpoint(
+                            item.record().id(),
+                            item.record().sessionId(),
+                            item.record().runId(),
+                            item.record().operation(),
+                            item.record().path(),
+                            item.record().createdAt(),
+                            failedAt,
+                            Status.ERROR,
+                            item.record().before(),
+                            new Snapshot(false, "", "")));
+                }
                 throw error;
             }
-            save(new Checkpoint(
-                    record.id(),
-                    record.sessionId(),
-                    record.runId(),
-                    record.operation(),
-                    record.path(),
-                    record.createdAt(),
-                    System.currentTimeMillis(),
-                    result.getState().name().equals("SUCCESS") ? Status.SUCCESS : Status.ERROR,
-                    record.before(),
-                    after));
+            Status finalStatus = result.getState().name().equals("SUCCESS") ? Status.SUCCESS : Status.ERROR;
+            long completedAt = System.currentTimeMillis();
+            for (int i = 0; i < pending.size(); i++) {
+                PendingRecord item = pending.get(i);
+                save(new Checkpoint(
+                        item.record().id(),
+                        item.record().sessionId(),
+                        item.record().runId(),
+                        item.record().operation(),
+                        item.record().path(),
+                        item.record().createdAt(),
+                        completedAt,
+                        finalStatus,
+                        item.record().before(),
+                        afterSnapshots.get(i)));
+            }
             return result;
         }
     }
@@ -405,7 +446,7 @@ public final class ProjectCheckpointStore {
                     try { cp = HEADERS.readValue(file.toFile(), Checkpoint.class); }
                     catch (IOException ignored) { continue; }
                     if (!session.equals(cp.sessionId()) || (onlyRun != null && !onlyRun.equals(cp.runId()))
-                            || !("edit_file".equals(cp.operation()) || "create_file".equals(cp.operation()))
+                            || !TRACKED_OPERATIONS.contains(cp.operation())
                             || (cp.status() != Status.SUCCESS && cp.status() != Status.RESTORED)) continue;
                     changes.add(new FileChange(cp.runId(), cp.path(), cp.status() == Status.RESTORED
                             ? cp.createdAt() : Math.max(cp.createdAt(), cp.updatedAt()), fingerprint(cp.after())));
@@ -602,23 +643,7 @@ public final class ProjectCheckpointStore {
     }
 
     private Path safeFile(String relativePath) {
-        Path relative = Path.of(relativePath);
-        if (relative.isAbsolute() || relative.getRoot() != null)
-            throw new IllegalArgumentException("检查点路径无效。");
-        Path file = root.resolve(relative).normalize();
-        if (!file.startsWith(root) || file.equals(root))
-            throw new IllegalArgumentException("检查点路径超出项目。");
-        try {
-            Path parent = file.getParent().toRealPath();
-            if (!parent.startsWith(root))
-                throw new IllegalArgumentException("检查点路径超出项目。");
-            Path resolved = parent.resolve(file.getFileName().toString());
-            if (Files.isSymbolicLink(resolved))
-                throw new IllegalArgumentException("检查点不能恢复符号链接。");
-            return resolved;
-        } catch (IOException error) {
-            throw new IllegalArgumentException("检查点路径超出项目。", error);
-        }
+        return safeRestoreFile(relativePath);
     }
 
     private void save(Checkpoint checkpoint) {

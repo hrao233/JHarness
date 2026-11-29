@@ -25,7 +25,7 @@ Options:
   --project <path>       Project root (default: current directory)
   --session <uuid>       Reuse an explicit session
   --new-session          Create a new session for this project
-  --permission <mode>    ask | assist | full | durable (default: ask)
+  --permission <mode>    ask | assist | plan | full | durable (default: ask)
   --json                 Emit backend events as JSON lines
   --effort <level>       Reasoning effort (default: JHARNESS_EFFORT or high)
   --fast                 Request the provider fast tier
@@ -82,8 +82,8 @@ function parse(argv) {
   if (!['run', 'doctor'].includes(options.command)) {
     throw new Error('未知命令：' + options.command);
   }
-  if (!['ask', 'assist', 'full', 'durable'].includes(options.permission)) {
-    throw new Error('审批模式必须是 ask、assist、full 或 durable。');
+  if (!['ask', 'assist', 'plan', 'full', 'durable'].includes(options.permission)) {
+    throw new Error('审批模式必须是 ask、assist、plan、full 或 durable。');
   }
   if (options.session && !ID.test(options.session)) throw new Error('会话 ID 无效。');
   return options;

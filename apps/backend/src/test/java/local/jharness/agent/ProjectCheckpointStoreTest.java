@@ -236,7 +236,91 @@ class ProjectCheckpointStoreTest {
         write(file, original + "!");
         assertEquals("ERROR", tools.edit("edge.txt", "尾", "").getState().name());
         assertEquals(original + "!", Files.readString(file));
-        assertEquals("ERROR", tools.create("new.txt", "a".repeat(65537)).getState().name());
+        assertEquals("ERROR", tools.create("new.txt", "a".repeat(1024 * 1024 + 1)).getState().name());
+    }
+
+    @Test
+    void checkpointsAndRestoresMultiFilePatchesMovesAndDeletes() throws Exception {
+        Path project = Files.createDirectories(temporary.resolve("project-patch"));
+        Path workspace = Files.createDirectories(temporary.resolve("workspace-patch"));
+        write(project.resolve("keep.txt"), "line1\noldValue\nline3\n");
+        write(project.resolve("obsolete.txt"), "delete me\n");
+        write(project.resolve("legacy.txt"), "move me\n");
+
+        var store = new ProjectCheckpointStore(workspace, project);
+        String session = UUID.randomUUID().toString();
+        String run = UUID.randomUUID().toString();
+        var tools = new ProjectTools(project, workspace, new ApprovedOperation() {
+            @Override
+            public ToolResultBlock run(
+                    String operation,
+                    String path,
+                    String before,
+                    String after,
+                    String deniedMessage,
+                    java.util.function.Supplier<ToolResultBlock> action) {
+                return store.run(session, run, operation, path, action);
+            }
+
+            @Override
+            public ToolResultBlock runBatch(
+                    String operation,
+                    String displayPath,
+                    String before,
+                    String after,
+                    String deniedMessage,
+                    java.util.List<ProjectCheckpointStore.Target> targets,
+                    java.util.function.Supplier<ToolResultBlock> action) {
+                return store.runBatch(session, run, operation, targets, action);
+            }
+        });
+
+        String v4aPatch = """
+                *** Begin Patch
+                *** Update File: keep.txt
+                @@
+                 line1
+                -oldValue
+                +newValue
+                 line3
+                *** Add File: sub/added.txt
+                +hello patch
+                +second line
+                *** Delete File: obsolete.txt
+                *** End Patch
+                """;
+        assertEquals("SUCCESS", tools.applyPatch(v4aPatch).getState().name());
+        assertEquals("line1\nnewValue\nline3\n", Files.readString(project.resolve("keep.txt")));
+        assertEquals("hello patch\nsecond line", Files.readString(project.resolve("sub/added.txt")));
+        assertFalse(Files.exists(project.resolve("obsolete.txt")));
+
+        String unifiedPatch = """
+                --- a/keep.txt
+                +++ b/keep.txt
+                @@ -1,3 +1,3 @@
+                 line1
+                -newValue
+                +finalValue
+                 line3
+                """;
+        assertEquals("SUCCESS", tools.applyPatch(unifiedPatch).getState().name());
+        assertEquals("line1\nfinalValue\nline3\n", Files.readString(project.resolve("keep.txt")));
+
+        assertEquals("SUCCESS", tools.move("legacy.txt", "renamed/modern.txt").getState().name());
+        assertFalse(Files.exists(project.resolve("legacy.txt")));
+        assertEquals("move me\n", Files.readString(project.resolve("renamed/modern.txt")));
+
+        var preview = store.previewRun(session, run);
+        assertTrue(preview.canRestore());
+        assertEquals(5, preview.files().size());
+
+        var restored = store.restoreRun(session, run);
+        assertEquals(ProjectCheckpointStore.ChangeSetStatus.RESTORED, restored.status());
+        assertEquals("line1\noldValue\nline3\n", Files.readString(project.resolve("keep.txt")));
+        assertEquals("delete me\n", Files.readString(project.resolve("obsolete.txt")));
+        assertEquals("move me\n", Files.readString(project.resolve("legacy.txt")));
+        assertFalse(Files.exists(project.resolve("sub/added.txt")));
+        assertFalse(Files.exists(project.resolve("renamed/modern.txt")));
     }
 
     private static void write(Path file, String text) {

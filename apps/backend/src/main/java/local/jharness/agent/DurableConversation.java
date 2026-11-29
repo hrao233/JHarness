@@ -43,7 +43,8 @@ import reactor.core.publisher.Mono;
  */
 public final class DurableConversation implements AutoCloseable {
     private static final List<String> CONFIRMED_TOOLS = List.of(
-            "edit_file", "create_file", "run_command", "web_fetch", "web_search",
+            "edit_file", "create_file", "delete_file", "move_file", "apply_patch",
+            "run_command", "web_fetch", "web_search",
             "automation_create", "automation_update", "automation_delete");
     private static final int MAX_TITLE_LENGTH = 96;
 
@@ -364,6 +365,17 @@ public final class DurableConversation implements AutoCloseable {
             if (label.isEmpty()) label = text(call, "id");
             return new Approval(id, name, label, "", AutomationTools.describeCallInput(name, call.getInput()));
         }
+        if ("move_file".equals(name)) {
+            String from = text(call, "source_path");
+            String to = text(call, "target_path");
+            return new Approval(id, name, from + " -> " + to, from, to);
+        }
+        if ("apply_patch".equals(name)) {
+            return new Approval(id, name, "", "", text(call, "patch"));
+        }
+        if ("delete_file".equals(name)) {
+            return new Approval(id, name, text(call, "path"), "（删除此文件；快照将保存至检查点）", "");
+        }
         return new Approval(
                 id,
                 name,
@@ -485,12 +497,40 @@ public final class DurableConversation implements AutoCloseable {
             var projectTools = new ProjectTools(
                     request.project(),
                     request.workspace(),
-                    (operation, path, before, after, denied, action) -> checkpoints.run(
-                            sessionId,
-                            currentRun.get() == null ? "durable" : currentRun.get(),
-                            operation,
-                            path,
-                            action));
+                    new ApprovedOperation() {
+                        @Override
+                        public ToolResultBlock run(
+                                String operation,
+                                String path,
+                                String before,
+                                String after,
+                                String denied,
+                                java.util.function.Supplier<ToolResultBlock> action) {
+                            return checkpoints.run(
+                                    sessionId,
+                                    currentRun.get() == null ? "durable" : currentRun.get(),
+                                    operation,
+                                    path,
+                                    action);
+                        }
+
+                        @Override
+                        public ToolResultBlock runBatch(
+                                String operation,
+                                String displayPath,
+                                String before,
+                                String after,
+                                String denied,
+                                List<ProjectCheckpointStore.Target> targets,
+                                java.util.function.Supplier<ToolResultBlock> action) {
+                            return checkpoints.runBatch(
+                                    sessionId,
+                                    currentRun.get() == null ? "durable" : currentRun.get(),
+                                    operation,
+                                    targets,
+                                    action);
+                        }
+                    });
             for (var tool : request.pluginTools()) {
                 toolkit.registerTool(tool.isReadOnly() ? tool : new ConfirmedTool(tool, projectTools));
             }
@@ -530,7 +570,7 @@ public final class DurableConversation implements AutoCloseable {
             agent = ConversationRuntime.builder(request, toolkit, memory)
                     .middleware(events)
                     .build();
-            session = agent.session(request.context());
+            session = agent.session(ConversationRuntime.withSubagentDefaults(request.context()));
             subscription = session.events().subscribe(this::route);
         }
 
@@ -609,26 +649,60 @@ public final class DurableConversation implements AutoCloseable {
 
         @Override
         public ToolUseBlock prepareConfirmation(ToolUseBlock call) {
-            if (!"edit_file".equals(call.getName())) return call;
+            String name = call.getName();
+            String version = switch (name) {
+                case "edit_file", "delete_file" -> projectTools.editVersion(text(call, "path"));
+                case "move_file" -> projectTools.moveVersion(text(call, "source_path"), text(call, "target_path"));
+                case "apply_patch" -> projectTools.patchVersion(text(call, "patch"));
+                default -> null;
+            };
+            if (version == null) return call;
             var metadata = new LinkedHashMap<>(call.getMetadata());
-            metadata.put(EDIT_VERSION, projectTools.editVersion(text(call, "path")));
+            metadata.put(EDIT_VERSION, version);
             return new ToolUseBlock(call.getId(), call.getName(), call.getInput(), call.getContent(),
                     metadata, call.getState());
         }
 
         @Override
         public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
-            if (!"edit_file".equals(delegate.getName())) return delegate.callAsync(param);
+            String name = delegate.getName();
+            if (!List.of("edit_file", "delete_file", "move_file", "apply_patch").contains(name)) {
+                return delegate.callAsync(param);
+            }
             var call = param.getToolUseBlock();
             if (!(call.getMetadata().get(EDIT_VERSION) instanceof String version) || version.isEmpty()) {
-                return Mono.just(ToolResultBlock.error("缺少审批时的文件版本，请重新读取并申请编辑。"));
+                return Mono.just(ToolResultBlock.error("缺少审批时的文件版本，请重新读取并申请修改。"));
             }
-            if (!(param.getInput().get("path") instanceof String path)
-                    || !(param.getInput().get("old_text") instanceof String before)
-                    || !(param.getInput().get("new_text") instanceof String after)) {
-                return Mono.just(ToolResultBlock.error("请提供文件路径、原文和替换文本。"));
-            }
-            return Mono.fromCallable(() -> projectTools.edit(path, before, after, version));
+            return switch (name) {
+                case "edit_file" -> {
+                    if (!(param.getInput().get("path") instanceof String path)
+                            || !(param.getInput().get("old_text") instanceof String before)
+                            || !(param.getInput().get("new_text") instanceof String after)) {
+                        yield Mono.just(ToolResultBlock.error("请提供文件路径、原文和替换文本。"));
+                    }
+                    boolean replaceAll = Boolean.TRUE.equals(param.getInput().get("replace_all"));
+                    yield Mono.fromCallable(() -> projectTools.edit(path, before, after, replaceAll, version));
+                }
+                case "delete_file" -> {
+                    if (!(param.getInput().get("path") instanceof String path)) {
+                        yield Mono.just(ToolResultBlock.error("请提供要删除的文件路径。"));
+                    }
+                    yield Mono.fromCallable(() -> projectTools.delete(path, version));
+                }
+                case "move_file" -> {
+                    if (!(param.getInput().get("source_path") instanceof String src)
+                            || !(param.getInput().get("target_path") instanceof String dst)) {
+                        yield Mono.just(ToolResultBlock.error("请提供源文件路径和目标文件路径。"));
+                    }
+                    yield Mono.fromCallable(() -> projectTools.move(src, dst, version));
+                }
+                default -> {
+                    if (!(param.getInput().get("patch") instanceof String patch)) {
+                        yield Mono.just(ToolResultBlock.error("请提供补丁内容。"));
+                    }
+                    yield Mono.fromCallable(() -> projectTools.applyPatch(patch, version));
+                }
+            };
         }
     }
 }

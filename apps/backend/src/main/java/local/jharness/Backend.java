@@ -42,8 +42,10 @@ import local.jharness.agent.ConversationRuntime;
 import local.jharness.agent.DurableApprovalStore;
 import local.jharness.agent.DurableConversation;
 import local.jharness.agent.ProjectCheckpointStore;
+import local.jharness.agent.ProjectTools;
 import local.jharness.agent.SessionArchive;
 import local.jharness.agent.TaskReportStore;
+import local.jharness.mcp.McpServerManager;
 import local.jharness.memory.ProjectMemory;
 import local.jharness.plugin.ExternalPluginManager;
 import local.jharness.search.SessionSearchIndex;
@@ -62,6 +64,8 @@ public final class Backend {
     private final SessionSearchIndex sessionSearch;
     private final ExternalPluginManager externalPlugins;
     private final Map<String, ExternalPluginManager> projectPlugins = new java.util.concurrent.ConcurrentHashMap<>();
+    private final McpServerManager globalMcpServers;
+    private final Map<String, McpServerManager> projectMcpServers = new java.util.concurrent.ConcurrentHashMap<>();
     private final local.jharness.browser.BrowserHostRegistry browsers;
     private final AutomationStore automations;
     private final ConversationRuntime conversations = new ConversationRuntime(this::event, Backend::describe);
@@ -80,6 +84,7 @@ public final class Backend {
         this.automations = new AutomationStore(AutomationStore.resolveDefaultFile(dataDirectory));
         this.sessionSearch = new SessionSearchIndex(dataDirectory.resolve("session-search.sqlite"));
         this.externalPlugins = new ExternalPluginManager(dataDirectory);
+        this.globalMcpServers = new McpServerManager(dataDirectory);
     }
 
     public static void main(String[] args) throws Exception {
@@ -118,6 +123,8 @@ public final class Backend {
         browsers.close();
         projectPlugins.values().forEach(ExternalPluginManager::close);
         externalPlugins.close();
+        projectMcpServers.values().forEach(McpServerManager::close);
+        globalMcpServers.close();
     }
 
     void handle(JsonNode request) {
@@ -172,6 +179,12 @@ public final class Backend {
                 case "upgradeExternalPlugin" -> pluginRegistry(params).upgrade(required(params, "pluginId"),
                         required(params, "fromDigest"), required(params, "toDigest"));
                 case "uninstallExternalPlugin" -> pluginRegistry(params).uninstall(required(params, "pluginId"));
+                case "listMcpServers" -> mcpRegistry(params).list();
+                case "saveMcpServer" -> mcpRegistry(params).save(params.path("server"));
+                case "setMcpServerEnabled" -> mcpRegistry(params).setEnabled(
+                        required(params, "serverId"), params.path("enabled").asBoolean(false));
+                case "testMcpServer" -> mcpRegistry(params).test(required(params, "serverId"));
+                case "removeMcpServer" -> mcpRegistry(params).remove(required(params, "serverId"));
                 case "checkpoints" -> checkpointStore(params).list(params.path("sessionId").asText(""));
                 case "checkpoint" -> checkpointStore(params).get(identifier(params, "checkpointId"));
                 case "restoreCheckpoint" -> checkpointStore(params).restore(
@@ -197,6 +210,9 @@ public final class Backend {
                 case "approve" -> conversations.approve(identifier(params, "runId"),
                         identifier(params, "approvalId"), params.path("allow").asBoolean(false));
                 case "listAutomations" -> automations.list(params.path("projectId").asText(""));
+                case "listProjectFiles" -> ProjectTools.listVisibleFiles(
+                        Path.of(required(params, "projectPath")).toRealPath(),
+                        Math.min(3000, Math.max(50, params.path("limit").asInt(2000))));
                 default -> throw new IllegalArgumentException("未知操作。");
             };
             send(Map.of("id", id, "result", result));
@@ -559,6 +575,14 @@ public final class Backend {
                 id -> new ExternalPluginManager(dataDirectory.resolve(id).resolve("plugins")));
     }
 
+    private McpServerManager mcpRegistry(JsonNode params) {
+        if (!params.hasNonNull("projectId") || params.path("projectId").asText("").isBlank()) {
+            return globalMcpServers;
+        }
+        return projectMcpServers.computeIfAbsent(identifier(params, "projectId"),
+                id -> new McpServerManager(dataDirectory.resolve(id).resolve("mcp")));
+    }
+
     private ExternalPluginManager.Status installExternalPlugin(JsonNode params) {
         return pluginRegistry(params).install(Path.of(required(params, "directory")).toAbsolutePath().normalize());
     }
@@ -604,7 +628,7 @@ public final class Backend {
 
     private ConversationRuntime.Request request(
             JsonNode params, String permission, boolean requireInput) throws Exception {
-        if (!List.of("ask", "assist", "full", "durable", "create").contains(permission))
+        if (!List.of("ask", "assist", "plan", "full", "durable", "create").contains(permission))
             throw new IllegalArgumentException("无效的审批模式。");
         String runId = identifier(params, "runId");
         var runtimeContext = RuntimeContext.builder(context(params)).runId(runId).build();
@@ -623,14 +647,33 @@ public final class Backend {
         var localIds = local.list().stream().map(ExternalPluginManager.Status::id).collect(java.util.stream.Collectors.toSet());
         var names = tools.stream().map(tool -> tool.getName()).collect(java.util.stream.Collectors.toSet());
         tools.addAll(externalPlugins.tools(localIds, names));
+        tools.forEach(tool -> names.add(tool.getName()));
+
+        var localMcp = mcpRegistry(params);
+        var mcpTools = new ArrayList<>(localMcp.tools(java.util.Set.of(), names));
+        mcpTools.forEach(tool -> names.add(tool.getName()));
+        if (localMcp != globalMcpServers) {
+            var localMcpIds = localMcp.list().stream().map(McpServerManager.Status::id).collect(java.util.stream.Collectors.toSet());
+            mcpTools.addAll(globalMcpServers.tools(localMcpIds, names));
+        }
+        tools.addAll(mcpTools);
+
         var config = new ArrayList<String>();
         config.add(project.toString());
+        config.add(permission);
         for (String field : List.of("provider", "baseUrl", "model", "key", "effort", "serviceTier"))
             config.add(params.path(field).asText(""));
         boolean vision = !params.path("provider").asText().equals("deepseek") || params.path("model").asText().equals("deepseek-flash");
         config.add(Boolean.toString(vision));
         config.add(Boolean.toString(autoMemory));
-        tools.stream().map(tool -> tool.getName() + ":" + ExternalPluginManager.toolVersion(tool)).sorted().forEach(config::add);
+        tools.stream()
+                .map(tool -> {
+                    String ver = ExternalPluginManager.toolVersion(tool);
+                    if (ver.isEmpty()) ver = McpServerManager.toolVersion(tool);
+                    return tool.getName() + ":" + ver;
+                })
+                .sorted()
+                .forEach(config::add);
         String fingerprint = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
                 .digest(json.writeValueAsBytes(config)));
         return new ConversationRuntime.Request(workspace(params), project, runtimeContext, message,

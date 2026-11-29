@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Check, ChevronDown, ChevronRight, FileText, FolderOpen, Hand, History, Image, ListPlus, Paperclip, Plus,
+import { ArrowUp, Check, ChevronDown, ChevronRight, Compass, FileText, FolderOpen, Hand, History, Image, ListPlus, Paperclip, Plus,
   TriangleAlert, Puzzle, ShieldAlert, ShieldCheck, Square, X, Zap } from 'lucide-react';
 
 const permissionOptions = [
+  { id: 'plan', label: '规划模式', description: '只读探索代码库并输出实施方案（PLAN.md），不修改项目文件', Icon: Compass },
   { id: 'ask', label: '请求批准', description: '每次修改或创建项目文件前询问', Icon: Hand },
   { id: 'assist', label: '帮我批准', description: '用当前模型单独审查拟议改动。审查不确定时由你决定', Icon: ShieldCheck },
   { id: 'create', label: '创造模式', description: '让助手编写工具插件，经你批准后安装并启用', Icon: Puzzle },
@@ -13,16 +14,59 @@ export const effortLabels = { none: '关闭', minimal: '最低', low: '低', med
   high: '高', xhigh: '很高', max: '极高' };
 const partIcons = { file: FileText, folder: FolderOpen, image: Image, skill: FileText, plugin: Puzzle };
 
+function detectAtToken(text, cursor) {
+  const head = text.slice(0, cursor ?? text.length);
+  const match = /(?:^|\s)@([^\s@]*)$/.exec(head);
+  if (!match) return null;
+  const query = match[1];
+  const atIndex = head.length - query.length - 1;
+  return { query, start: atIndex, end: cursor ?? text.length };
+}
+
+function rankFiles(files, query) {
+  if (!files?.length) return [];
+  const q = query.toLowerCase();
+  if (!q) return files.slice(0, 8);
+  const scored = [];
+  for (const file of files) {
+    const lower = file.toLowerCase();
+    const slash = lower.lastIndexOf('/');
+    const base = slash >= 0 ? lower.slice(slash + 1) : lower;
+    let score = -1;
+    if (base.startsWith(q)) score = 0;
+    else if (base.includes(q)) score = 1;
+    else if (lower.includes(q)) score = 2;
+    else {
+      let qi = 0;
+      for (let i = 0; i < lower.length && qi < q.length; i++) {
+        if (lower[i] === q[qi]) qi++;
+      }
+      if (qi === q.length) score = 3;
+    }
+    if (score >= 0) scored.push({ file, score, len: file.length });
+  }
+  scored.sort((a, b) => a.score - b.score || a.len - b.len || a.file.localeCompare(b.file));
+  return scored.slice(0, 8).map(entry => entry.file);
+}
+
 export function Composer({ draft, setDraft, project, loading, sendBlocked, run, send, stop, parts, remove, attach,
+    pasteImage, loadProjectFiles,
     availableParts, loadParts, addPart, permission, setPermission, models, modelId, model,
     defaultModelId, effort, setEffort, fast, setFast, selectModel, settings, canSteer, queueTask }) {
   const [menu, setMenu] = useState(null);
   const [confirmFullAccess, setConfirmFullAccess] = useState(false);
+  const [atState, setAtState] = useState(null);
+  const [atIndex, setAtIndex] = useState(0);
+  const [fileCache, setFileCache] = useState({ projectId: null, files: null });
   const box = useRef(null);
+  const inputRef = useRef(null);
   const permissionButton = useRef(null);
-  const choice = permissionOptions.find(option => option.id === permission) || permissionOptions[1];
+  const choice = permissionOptions.find(option => option.id === permission) || permissionOptions.find(option => option.id === 'assist');
   const levels = model?.effortLevels || [];
   const tick = Math.max(0, levels.indexOf(effort));
+  const atMatches = atState && fileCache.projectId === project?.id && fileCache.files
+    ? rankFiles(fileCache.files, atState.query)
+    : [];
 
   useEffect(() => {
     function dismiss(event) {
@@ -47,7 +91,57 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
     };
   }, [menu, run]);
 
-  useEffect(() => setMenu(null), [project?.id, run]);
+  useEffect(() => {
+    setMenu(null);
+    setAtState(null);
+  }, [project?.id, run]);
+
+  useEffect(() => {
+    if (!atState || !project?.id || !loadProjectFiles) return;
+    if (fileCache.projectId === project.id && fileCache.files) return;
+    let active = true;
+    const pid = project.id;
+    loadProjectFiles(pid).then(files => {
+      if (active) setFileCache({ projectId: pid, files: Array.isArray(files) ? files : [] });
+    });
+    return () => { active = false; };
+  }, [atState, project?.id, loadProjectFiles, fileCache.projectId, fileCache.files]);
+
+  function applyAtSelection(selectedFile) {
+    if (!atState) return;
+    const prefix = draft.slice(0, atState.start);
+    const suffix = draft.slice(atState.end);
+    const replacement = '@' + selectedFile + (suffix.startsWith(' ') ? '' : ' ');
+    const nextDraft = (prefix + replacement + suffix).slice(0, 16000);
+    const caret = prefix.length + replacement.length;
+    setDraft(nextDraft);
+    setAtState(null);
+    requestAnimationFrame(() => {
+      if (inputRef.current) {
+        inputRef.current.focus();
+        inputRef.current.setSelectionRange(caret, caret);
+      }
+    });
+  }
+
+  function handlePaste(event) {
+    if (!project || run || loading || !pasteImage) return;
+    const items = Array.from(event.clipboardData?.items || []);
+    const imageItem = items.find(item => ['image/png', 'image/jpeg', 'image/webp'].includes(item.type));
+    if (!imageItem) return;
+    const blob = imageItem.getAsFile();
+    if (!blob) return;
+    event.preventDefault();
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      if (comma > 0) {
+        void pasteImage({ mime: imageItem.type, data: result.slice(comma + 1), name: blob.name || '' });
+      }
+    };
+    reader.readAsDataURL(blob);
+  }
 
   function toggle(next) {
     setMenu(menu === next ? null : next);
@@ -82,14 +176,57 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
         <button type="button" aria-label={'移除 ' + part.name} disabled={!!run} onClick={() => remove(part)}><X size={14}/></button>
       </span>;
     })}</div>}
-    <textarea rows="2" maxLength={16000} value={draft}
+    {atState && !!atMatches.length && <div className="popover at-file-menu" role="listbox" aria-label="引用项目文件">
+      <div className="menu-label">引用项目文件（@path）</div>
+      {atMatches.map((file, idx) => <button type="button" role="option" key={file}
+        aria-selected={idx === atIndex}
+        className={'menu-row' + (idx === atIndex ? ' at-selected' : '')}
+        onMouseDown={event => { event.preventDefault(); applyAtSelection(file); }}>
+        <FileText size={16}/><span className="menu-copy">{file}</span>
+      </button>)}
+    </div>}
+    <textarea ref={inputRef} rows="2" maxLength={16000} value={draft}
       placeholder={!project ? '先打开项目文件夹' : run ? '补充当前任务，或排队后续任务'
-        : '和 JHarness 一起工作'}
+        : '和 JHarness 一起工作（输入 @ 引用项目文件，Ctrl+V 粘贴截图）'}
       aria-label="消息" disabled={!project || loading} readOnly={!!run && !canSteer}
-      onChange={event => setDraft(event.target.value)}
+      onPaste={handlePaste}
+      onChange={event => {
+        const value = event.target.value;
+        const caret = event.target.selectionStart;
+        setDraft(value);
+        const token = !run ? detectAtToken(value, caret) : null;
+        setAtState(token);
+        setAtIndex(0);
+      }}
+      onClick={event => {
+        if (!run) setAtState(detectAtToken(event.currentTarget.value, event.currentTarget.selectionStart));
+      }}
       onKeyDown={event => {
+        if (atState && atMatches.length) {
+          if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            setAtIndex(current => (current + 1) % atMatches.length);
+            return;
+          }
+          if (event.key === 'ArrowUp') {
+            event.preventDefault();
+            setAtIndex(current => (current - 1 + atMatches.length) % atMatches.length);
+            return;
+          }
+          if ((event.key === 'Enter' || event.key === 'Tab') && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            applyAtSelection(atMatches[Math.min(atIndex, atMatches.length - 1)]);
+            return;
+          }
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            setAtState(null);
+            return;
+          }
+        }
         if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
           setMenu(null);
+          setAtState(null);
           void send(event);
         }
       }}/>
@@ -350,7 +487,12 @@ export function ApprovalCard({ item, decide, openBrowser, dismiss, disabled, dis
       : automation ? (item.operation === 'automation_create' ? '创建定时自动任务'
         : item.operation === 'automation_update' ? '更新定时自动任务' : '删除定时自动任务')
       : web ? (item.operation === 'web_search' ? '搜索网页' : '读取网页')
-      : item.operation === 'create_file' ? '创建文件' : '编辑文件'}</strong>
+      : item.operation === 'create_file' ? '创建文件'
+      : item.operation === 'delete_file' ? '删除文件'
+      : item.operation === 'move_file' ? '移动或重命名文件'
+      : item.operation === 'apply_patch' ? '应用补丁'
+      : item.operation === 'plan_exit' ? '批准实施方案并开始执行'
+      : '编辑文件'}</strong>
       {item.path && <code>{item.path}</code>}</div>
     {dismiss && <p className="muted">{interruption}清除记录只会将其从此处移除。</p>}
     {takeover && openBrowser && <button type="button" onClick={openBrowser}>打开内置浏览器</button>}

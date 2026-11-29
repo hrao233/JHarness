@@ -61,25 +61,25 @@ import java.util.List;
  * — is still treated as ordinary content and matches nothing; that is out of scope here, but
  * stated because the rest of this class advertises newline tolerance.
  */
-final class FuzzyTextMatcher {
+public final class FuzzyTextMatcher {
 
     /** Match strictness level. Ordered most-strict-first so callers can compare with {@code <}. */
-    enum Level {
+    public enum Level {
         EXACT,
         TRAILING_WS_STRIPPED,
         WHITESPACE_COLLAPSED
     }
 
     /** A match in {@code existing}: original-string byte offsets, inclusive-exclusive. */
-    record MatchRange(int start, int end, Level level) {
-        int length() {
+    public record MatchRange(int start, int end, Level level) {
+        public int length() {
             return end - start;
         }
     }
 
     /** Outcome bundle for the caller. */
-    record SearchResult(List<MatchRange> matches, Level level) {
-        boolean isEmpty() {
+    public record SearchResult(List<MatchRange> matches, Level level) {
+        public boolean isEmpty() {
             return matches.isEmpty();
         }
     }
@@ -94,7 +94,7 @@ final class FuzzyTextMatcher {
      *     caller can apply uniqueness checks against same-level peers); {@code matches} is empty
      *     when nothing matches at any level.
      */
-    static SearchResult search(String existing, String needle) {
+    public static SearchResult search(String existing, String needle) {
         if (existing == null || needle == null || needle.isEmpty()) {
             return new SearchResult(Collections.emptyList(), Level.EXACT);
         }

@@ -702,6 +702,38 @@ function register() {
     if (!project) return [];
     return (await projectParts(project.directory)).map(({ text, ...part }) => ({ ...part, label: label(part) }));
   });
+  ipcMain.handle('jh:project-files', async (_, projectId) => {
+    const project = settings().projects.find(item => item.id === projectId);
+    if (!project) return [];
+    return call('listProjectFiles', { projectPath: project.directory, limit: 2000 });
+  });
+  ipcMain.handle('jh:paste-image', async (_, projectId, payload = {}) => {
+    const project = settings().projects.find(item => item.id === projectId);
+    if (!project) throw new Error('请先打开项目。');
+    const mime = String(payload.mime || '').toLowerCase();
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(mime)) {
+      throw new Error('仅支持粘贴 PNG、JPEG 或 WebP 图片。');
+    }
+    const raw = String(payload.data || '');
+    if (!raw || raw.length > 7 * 1024 * 1024) throw new Error('粘贴的图片超过 5 MiB 上限。');
+    const buffer = Buffer.from(raw, 'base64');
+    if (!buffer.length || buffer.length > 5 * 1024 * 1024) throw new Error('粘贴的图片超过 5 MiB 上限。');
+    const validMagic = mime === 'image/png'
+      ? buffer.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+      : mime === 'image/jpeg'
+        ? buffer.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))
+        : buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF'
+          && buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+    if (!validMagic) throw new Error('剪贴板图片数据格式无效。');
+    const ext = mime === 'image/png' ? 'png' : mime === 'image/jpeg' ? 'jpg' : 'webp';
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(11, 19);
+    const name = String(payload.name || `粘贴截图-${stamp}.${ext}`).slice(0, 80);
+    if (attachments.size >= 16) attachments.delete(attachments.keys().next().value);
+    const id = randomUUID();
+    const item = { name, kind: 'image', mime, image: buffer.toString('base64') };
+    attachments.set(id, { projectId, ...item });
+    return { id, label: label(item), name, kind: 'image' };
+  });
   ipcMain.handle('jh:external-plugins', (_, projectId) => call('listExternalPlugins', { projectId }));
   ipcMain.handle('jh:install-external-plugin', async (_, projectId) => {
     const result = await dialog.showOpenDialog(win, {
@@ -732,6 +764,18 @@ function register() {
   });
   ipcMain.handle('jh:uninstall-external-plugin', (_, pluginId, projectId) =>
     call('uninstallExternalPlugin', { pluginId, projectId }));
+  ipcMain.handle('jh:mcp-servers', (_, projectId) =>
+    call('listMcpServers', projectId ? { projectId } : {}));
+  ipcMain.handle('jh:save-mcp-server', (_, server, projectId) =>
+    call('saveMcpServer', projectId ? { server, projectId } : { server }));
+  ipcMain.handle('jh:set-mcp-server', (_, serverId, enabled, projectId) =>
+    call('setMcpServerEnabled', projectId
+      ? { serverId, enabled: enabled === true, projectId }
+      : { serverId, enabled: enabled === true }));
+  ipcMain.handle('jh:test-mcp-server', (_, serverId, projectId) =>
+    call('testMcpServer', projectId ? { serverId, projectId } : { serverId }));
+  ipcMain.handle('jh:remove-mcp-server', (_, serverId, projectId) =>
+    call('removeMcpServer', projectId ? { serverId, projectId } : { serverId }));
   ipcMain.handle('jh:test-model', (_, input) => {
     const model = modelInput(input);
     const effort = resolveEffort(model, input.testEffort);
@@ -754,7 +798,7 @@ function register() {
   ipcMain.handle('jh:chat', async (_, projectId, sessionId, message, runId, options = {}) => {
     const selected = context(projectId, sessionId);
     const { model, effort, fast } = conversationModel(options);
-    const permission = ['ask', 'assist', 'full', 'durable', 'create'].includes(options.permission) ? options.permission : 'assist';
+    const permission = ['ask', 'assist', 'plan', 'full', 'durable', 'create'].includes(options.permission) ? options.permission : 'assist';
     if (typeof message !== 'string' || !message.trim() || message.length > 16000) {
       throw new Error('请输入 16,000 字符以内的消息。');
     }

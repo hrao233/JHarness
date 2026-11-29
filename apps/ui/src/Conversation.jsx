@@ -200,6 +200,8 @@ export function Conversation({ items, sessionId, children, status, copy, quote, 
   </div>;
 }
 
+const toolLabels = { start_background_command: '启动后台服务', stop_background_command: '停止后台服务' };
+
 function ToolRecord({ item }) {
   const [open, setOpen] = useState(false);
   const autoOpened = useRef(false);
@@ -213,7 +215,7 @@ function ToolRecord({ item }) {
   }, [item.name, item.status, item.liveOutput]);
 
   return <details className="tool" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary><FileText size={15}/>{item.name}<small>{item.status}</small></summary>
+    <summary><FileText size={15}/>{toolLabels[item.name] || item.name}<small>{item.status}</small></summary>
     {item.args && <pre>{item.args}</pre>}
     {shownOutput && <pre>{shownOutput}</pre>}
   </details>;

@@ -135,7 +135,7 @@ async function call(method, params = {}) {
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(new Error('Java 后端响应超时。'));
-    }, method === 'rerunCommand' ? 150000 : 35000);
+    }, method === 'rerunCommand' ? 150000 : method === 'generateCommitMessage' ? 40000 : 35000);
     pending.set(id, { resolve, reject, timer });
     backend.stdin.write(JSON.stringify({ id, method, params }) + '\n');
   });
@@ -147,7 +147,7 @@ function publicSettings() {
     ...model, fastTier: fastTier(model), effortLevels: effortLevels(model), initialEffort: resolveEffort(model),
     hasKey: Boolean(encryptedKey)
   }));
-  return { projects: state.projects, models, defaultModelId: state.defaultModelId };
+  return { projects: state.projects, models, defaultModelId: state.defaultModelId, auxModelId: state.auxModelId || '' };
 }
 
 function migrateBookmarks() {
@@ -225,6 +225,12 @@ function conversationModel(options) {
   const profile = state.models.find(item => item.id === (options.modelId || state.defaultModelId));
   if (!profile) throw new Error('请先在设置中添加模型。');
   const model = modelInput(profile);
+  if (state.auxModelId) {
+    const aux = state.models.find(item => item.id === state.auxModelId);
+    if (!aux) throw new Error('找不到辅助模型，请检查模型设置。');
+    const { provider, baseUrl, model: name, key } = modelInput(aux);
+    Object.assign(model, { auxProvider: provider, auxBaseUrl: baseUrl, auxModel: name, auxKey: key });
+  }
   const effort = resolveEffort(model, options.effort);
   const fast = options.fast === true;
   if (fast && !model.fastTier) throw new Error('当前模型未配置快速模式。');
@@ -416,7 +422,7 @@ function register() {
     }))).sort((a, b) => b.updatedAt - a.updatedAt);
     return call('searchSessions', { query, sessions });
   });
-  ipcMain.handle('jh:git-review', async (_, projectId) => {
+  async function gitReview(projectId) {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) throw new Error('请先打开 Git 项目。');
     const options = { cwd: project.directory, windowsHide: true, encoding: 'utf8',
@@ -429,13 +435,21 @@ function register() {
         run(['diff', '--no-ext-diff', '--no-textconv', '--', '.']),
         run(['diff', '--cached', '--no-ext-diff', '--no-textconv', '--', '.'])
       ]);
-      return { status, unstaged, staged };
+      return { status, unstaged, staged, hasChanges: status.split('\n').slice(1).some(line => line.trim()) };
     } catch (error) {
       if (error.code === 'ENOENT') throw new Error('找不到 Git，请确认 Git 已安装且项目可访问。');
       if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('项目差异超过 1 MiB。');
       if (error.stderr?.includes('not a git repository')) throw new Error('当前目录没有 Git 仓库。');
       throw new Error('无法读取当前项目的 Git 状态。');
     }
+  }
+  ipcMain.handle('jh:git-review', (_, projectId) => gitReview(projectId));
+  ipcMain.handle('jh:git-commit-message', async (_, projectId, modelId) => {
+    const { status, unstaged, staged, hasChanges } = await gitReview(projectId);
+    if (!hasChanges) throw new Error('当前没有可提交的 Git 改动。');
+    const { model } = conversationModel({ modelId });
+    return call('generateCommitMessage', { ...model, status: status.split('\n').slice(1).join('\n').slice(0, 4000),
+      diff: [staged, unstaged].filter(Boolean).join('\n').slice(0, 24000) });
   });
   ipcMain.handle('jh:worktree-create', async (_, projectId, requestedName = '') => {
     const parent = settings().projects.find(item => item.id === projectId);
@@ -487,6 +501,7 @@ function register() {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) throw new Error('找不到项目。');
     if (!project.worktree) throw new Error('当前项目不是隔离工作树。');
+    await call('stopProjectBackgroundProcesses', { projectId }).catch(() => {});
     await managedWorktrees().remove(project.worktree, { force: force === true });
     changeSettings(state => { state.projects = state.projects.filter(item => item.id !== projectId); });
     return true;
@@ -587,6 +602,16 @@ function register() {
       || addProject(state, directory, legacyProject(dataDirectory, directory)));
   });
   ipcMain.handle('jh:session', (_, projectId, preferredId) => openBlankSession(projectId, preferredId));
+  for (const [channel, method] of [
+    ['background-processes', 'listBackgroundProcesses'],
+    ['background-output', 'readBackgroundProcess'],
+    ['background-stop', 'stopBackgroundProcess']
+  ]) {
+    ipcMain.handle('jh:' + channel, (_, projectId, processId) => {
+      if (!settings().projects.some(project => project.id === projectId)) throw new Error('找不到项目。');
+      return call(method, { projectId, processId });
+    });
+  }
   ipcMain.handle('jh:history', (_, project, session) => call('history', context(project, session)));
   ipcMain.handle('jh:context', (_, project, session) => call('context', context(project, session)));
   ipcMain.handle('jh:checkpoints', (_, projectId, sessionId = '') => {
@@ -791,6 +816,12 @@ function register() {
       if (index < 0) state.models.push(profile);
       else state.models[index] = profile;
       if (!state.defaultModelId || input.makeDefault) state.defaultModelId = id;
+      if (input.auxModelId !== undefined) {
+        if (input.auxModelId && !state.models.some(item => item.id === input.auxModelId)) {
+          throw new Error('请选择已保存的辅助模型。');
+        }
+        state.auxModelId = input.auxModelId;
+      }
       return id;
     });
     return { ...publicSettings(), savedModelId };

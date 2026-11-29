@@ -6,9 +6,11 @@ import { BookOpen, Brain, CircleCheck, CircleDashed, CircleX, ClipboardList, Dow
   from 'lucide-react';
 
 import { BrowserPanel } from './BrowserPanel.jsx';
+import { BackgroundProcesses } from './BackgroundProcesses.jsx';
 
 const titles = {
   browser: '内置浏览器',
+  processes: '后台服务',
   library: '资料库', plugins: 'Skills 与插件', search: '搜索会话', tasks: '任务中心',
   memory: '项目记忆', reports: '任务报告', automations: '自动任务', worktrees: '隔离工作树',
   context: '上下文', checkpoints: '检查点', maintenance: '数据与运维', review: '代码审查'
@@ -33,6 +35,7 @@ export function Navigation({ openPanel, project }) {
       {entry('memory', Brain, !project)}
       {entry('plugins', Puzzle)}
       {entry('automations', CalendarClock, !project)}
+      {entry('processes', SquareTerminal, !project)}
       {entry('worktrees', GitBranch, !project)}
       {entry('maintenance', Database)}
     </details>
@@ -51,7 +54,7 @@ const formatBytes = value => {
   return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GiB';
 };
 
-export function NavigationPanel({ panel, close, projects, project, bookmarks, openChat, removeBookmark,
+export function NavigationPanel({ panel, close, projects, project, bookmarks, openChat, removeBookmark, modelId, openLink,
     copy, addPart, busy, api, errorText, session, onWorktreesChanged, openWorktree, docked, settingsOpen, switchTool, reports, reportError, refreshReports, rerunning, rerunCommand }) {
   const dialog = useRef(null);
   const [query, setQuery] = useState('');
@@ -647,6 +650,7 @@ export function NavigationPanel({ panel, close, projects, project, bookmarks, op
         : <h2>{titles[panel]}</h2>}
       <button onClick={close} aria-label="关闭"><X size={18}/></button></div>
     {error && <p className="error-text" role="alert">{error}</p>}
+    {panel === 'processes' && project && <BackgroundProcesses key={project.id} api={api} projectId={project.id} openLink={openLink}/>}
     {panel === 'browser' && project && <BrowserPanel key={project.id + '/' + session?.id} api={api}
       project={project.id} docked={docked} settingsOpen={settingsOpen}/>}
     {floatingBrowser && <div className="browser-corner-grip" title="拖动调整窗口大小"
@@ -1367,6 +1371,8 @@ export function NavigationPanel({ panel, close, projects, project, bookmarks, op
       <div className="review-head"><span>{project?.name}</span>
         <button type="button" className="secondary" onClick={() => setRevision(value => value + 1)}>刷新</button></div>
       {!result && !error && <p className="muted">正在读取 Git 状态…</p>}
+      <CommitMessage key={revision + '/' + modelId} enabled={result?.hasChanges}
+        generate={() => api.generateCommitMessage(project.id, modelId)} copy={copy} errorText={errorText}/>
       {result && <>
         <pre className="review-code">{result.status || '无变更'}</pre>
         <div className="review-tabs">
@@ -1380,4 +1386,31 @@ export function NavigationPanel({ panel, close, projects, project, bookmarks, op
       </>}
     </>}
   </dialog>;
+}
+
+export function CommitMessage({ enabled, generate, copy, errorText }) {
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+  const [copied, setCopied] = useState(false);
+  async function generateMessage() {
+    setBusy(true);
+    setError('');
+    setMessage('');
+    setCopied(false);
+    try {
+      setMessage((await generate()).message);
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <section className="commit-message">
+    <button type="button" className="secondary" disabled={!enabled || busy} onClick={generateMessage}>
+      {busy ? '正在生成…' : '生成提交说明'}</button>
+    {error && <p className="error-text" role="alert">{error}</p>}
+    {message && <><pre className="review-code">{message}</pre><button type="button" className="secondary"
+      onClick={async () => setCopied(await copy(message))}>{copied ? '已复制' : '复制提交说明'}</button></>}
+  </section>;
 }

@@ -44,7 +44,7 @@ import reactor.core.publisher.Mono;
 public final class DurableConversation implements AutoCloseable {
     private static final List<String> CONFIRMED_TOOLS = List.of(
             "edit_file", "create_file", "delete_file", "move_file", "apply_patch",
-            "run_command", "web_fetch", "web_search",
+            "run_command", "start_background_command", "web_fetch", "web_search",
             "automation_create", "automation_update", "automation_delete");
     private static final int MAX_TITLE_LENGTH = 96;
 
@@ -365,6 +365,15 @@ public final class DurableConversation implements AutoCloseable {
             if (label.isEmpty()) label = text(call, "id");
             return new Approval(id, name, label, "", AutomationTools.describeCallInput(name, call.getInput()));
         }
+        if ("start_background_command".equals(name)) {
+            Integer port = call.getInput().get("wait_for_port") instanceof Number n ? n.intValue() : null;
+            return new Approval(
+                    id,
+                    name,
+                    "",
+                    "",
+                    BackgroundProcessTools.describeStartInput(text(call, "command"), text(call, "name"), port));
+        }
         if ("move_file".equals(name)) {
             String from = text(call, "source_path");
             String to = text(call, "target_path");
@@ -554,6 +563,17 @@ public final class DurableConversation implements AutoCloseable {
                             if (active != null) listener.event(active, type, data);
                         }));
             }
+            if (request.backgroundProcesses() != null) {
+                toolkit.registerTool(new BackgroundProcessTools(
+                        request.backgroundProcesses(),
+                        request.workspace().getFileName().toString(),
+                        request.project(),
+                        (operation, path, before, after, denied, action) -> action.get(),
+                        (type, data) -> {
+                            String active = currentRun.get();
+                            if (active != null) listener.event(active, type, data);
+                        }));
+            }
             ConversationRuntime.registerArtifactTool(
                     toolkit, request, reports, currentRun::get);
             for (String name : CONFIRMED_TOOLS) {
@@ -637,7 +657,7 @@ public final class DurableConversation implements AutoCloseable {
                     return Mono.just(PermissionDecision.deny("无法读取网页：" + error.getMessage()));
                 }
             }
-            String prompt = name.equals("run_command")
+            String prompt = (name.equals("run_command") || name.equals("start_background_command"))
                     ? "批准拟运行的项目命令"
                     : name.startsWith("web_")
                             ? "批准拟发起的网络请求"

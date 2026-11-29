@@ -36,6 +36,9 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
   let holdForSteer = false;
   let releaseHeldModel;
   let reviewResponses = [];
+  let releaseCommits;
+  const commitGate = new Promise(resolve => { releaseCommits = resolve; });
+  let pendingCommits = 0;
   const server = createServer(async (request, response) => {
     if (request.url === '/fixture-page') {
       websiteReads++;
@@ -45,6 +48,10 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     for await (const chunk of request) raw += chunk;
     const body = JSON.parse(raw);
     requests.push({ path: request.url, auth: request.headers.authorization, body });
+    if (body.model === 'slow-commit') {
+      if (++pendingCommits === 4) server.emit('commits-held');
+      await commitGate;
+    }
     if (holdForSteer) {
       holdForSteer = false;
       server.emit('model-held');
@@ -152,6 +159,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
       request.body.tools.every(tool => ['read_file', 'list_files', 'search_files', 'search_text', 'edit_file',
         'create_file', 'delete_file', 'move_file', 'apply_patch',
         'run_command', 'deliver_artifact', 'acceptance_write', 'todo_write',
+        'start_background_command', 'list_background_commands', 'read_background_command', 'stop_background_command',
         'plan_enter', 'plan_write', 'plan_exit',
         'agent_spawn', 'agent_send', 'agent_list',
         'memory_save', 'memory_get', 'memory_search',
@@ -445,7 +453,9 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
       ['create_file', { path: 'Approved.txt', content: 'approved' }],
     ];
     reviewResponses = ['APPROVE', 'DENY', 'unrecognized response'];
-    await call('chat', { ...context, sessionId: randomUUID(), ...model, runId: assist,
+    const aux = { auxProvider: 'compatible', auxBaseUrl: model.baseUrl.replace('/v1', '/aux/v2'),
+      auxModel: 'reviewer', auxKey: 'review-key' };
+    await call('chat', { ...context, sessionId: randomUUID(), ...model, ...aux, runId: assist,
       permission: 'assist', effort: 'low', serviceTier: 'priority', message: '修改并创建' });
     const create = await waitEvent(assist, 'approval');
     assert.equal(create.data.operation, 'create_file');
@@ -460,6 +470,8 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     const reviews = requests.filter(({ body }) => body.messages
       .some(message => JSON.stringify(message.content).includes('review one proposed project file write')));
     assert.equal(reviews.length, 3);
+    assert.ok(reviews.every(({ path, auth, body }) => path === '/aux/v2/chat/completions'
+      && auth === 'Bearer review-key' && body.model === 'reviewer'));
     assert.ok(reviews.every(({ body }) => !body.tools?.length && !body.service_tier && !body.reasoning_effort));
     assert.ok(requests.some(({ body }) => body.tools?.length && body.service_tier === 'priority'
       && body.reasoning_effort === 'low'));
@@ -649,7 +661,8 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     steps = [];
     const ledgers = path.join(data, context.projectId, 'memory');
     await writeFile(path.join(ledgers, '2000-01-01.md'), 'OLD-LEDGER-18');
-    await call('chat', { ...context, sessionId: randomUUID(), ...model, runId: automatic,
+    const beforeMemory = requests.length;
+    await call('chat', { ...context, sessionId: randomUUID(), ...model, ...aux, runId: automatic,
       permission: 'full', autoMemory: true, message: '记下新的项目约定' });
     await waitEvent(automatic, 'done');
     for (let i = 0; i < 60; i++) {
@@ -659,6 +672,10 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     const maintained = await call('memoryList', context);
     assert.match(await call('memoryRead', { ...context, name: maintained.daily[0] }), /AUTO-FACT-198/, backendLog);
     assert.match(maintained.summary, /已整理/);
+    for (const prompt of ['memory extraction assistant', 'New daily ledger entries to merge']) {
+      assert.ok(requests.slice(beforeMemory).some(({ body, path }) => body.model === 'reviewer'
+        && path === '/aux/v2/chat/completions' && JSON.stringify(body.messages).includes(prompt)));
+    }
     assert.deepEqual(maintained.archive, ['2000-01-01.md']);
     assert.match(await call('memoryRead', { ...context, name: '2000-01-01.md', archive: true }), /OLD-LEDGER-18/);
     const url = 'http://127.0.0.1:' + server.address().port + '/fixture-page';
@@ -1094,7 +1111,19 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     }
     await assert.rejects(call('testModel', { ...model, provider: 'deepseek', effort: 'medium' }));
     await assert.rejects(call('testModel', { ...model, provider: 'deepseek', serviceTier: 'fast' }));
+    const held = once(server, 'commits-held', { signal: AbortSignal.timeout(10000) });
+    const commit = () => call('generateCommitMessage', { ...model, model: 'slow-commit', status: ' M README.md' });
+    const replies = Promise.allSettled(Array.from({ length: 4 }, commit));
+    try {
+      await held;
+      assert.equal((await call('ping', {})).version, '0.1.0');
+      await assert.rejects(commit(), /请稍后重试/);
+    } finally {
+      releaseCommits();
+    }
+    assert.ok((await replies).every(reply => reply.status === 'fulfilled' && reply.value.message === 'OK'));
   } finally {
+    releaseCommits();
     if (child && child.exitCode === null) {
       const exited = once(child, 'exit');
       child.kill();

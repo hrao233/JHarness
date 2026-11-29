@@ -98,15 +98,16 @@ public final class TaskReportStore {
             CommandOutcome outcome,
             boolean outputTruncated,
             String output, boolean logComplete, List<String> testFailures,
-            Map<String, String> fileBaseline, List<String> changedFiles) {
+            Map<String, String> fileBaseline, List<String> changedFiles, int timeoutSeconds) {
         public CommandEvidence {
+            if (timeoutSeconds < 5 || timeoutSeconds > 600) timeoutSeconds = 120;
             testFailures = testFailures == null ? List.of() : List.copyOf(testFailures);
             changedFiles = changedFiles == null ? List.of() : List.copyOf(changedFiles);
             fileBaseline = fileBaseline == null ? Map.of() : Map.copyOf(fileBaseline);
         }
         CommandEvidence withChanges(List<String> files) {
             return new CommandEvidence(id, sessionId, runId, command, startedAt, finishedAt, durationMs,
-                    exitCode, outcome, outputTruncated, output, logComplete, testFailures, fileBaseline, files);
+                    exitCode, outcome, outputTruncated, output, logComplete, testFailures, fileBaseline, files, timeoutSeconds);
         }
     }
 
@@ -328,12 +329,12 @@ public final class TaskReportStore {
     CommandEvidence recordCommand(String id, boolean logComplete, List<String> failures, String sessionId, String runId, String command,
             long startedAt, long finishedAt, Integer exitCode, String outcome, boolean outputTruncated, String output) {
         return recordCommand(id, logComplete, failures, sessionId, runId, command, startedAt, finishedAt,
-                exitCode, outcome, outputTruncated, output, Map.of());
+                exitCode, outcome, outputTruncated, output, Map.of(), 120);
     }
 
     CommandEvidence recordCommand(String id, boolean logComplete, List<String> failures, String sessionId, String runId,
             String command, long startedAt, long finishedAt, Integer exitCode, String outcome, boolean outputTruncated,
-            String output, Map<String, String> baseline) {
+            String output, Map<String, String> baseline, int timeoutSeconds) {
         String session = segment(sessionId, "会话");
         String run = segment(runId, "任务");
         if (command == null || command.isBlank() || command.length() > 8_000)
@@ -352,7 +353,7 @@ public final class TaskReportStore {
                 outputTruncated || (output != null && output.length() > MAX_COMMAND_OUTPUT),
                 output != null && output.length() > MAX_COMMAND_OUTPUT
                         ? output.substring(0, 5900) + "\n[输出已截断，保留首尾]\n" + output.substring(output.length() - 5900)
-                        : bounded(output, MAX_COMMAND_OUTPUT), logComplete, List.copyOf(failures), baseline, List.of());
+                        : bounded(output, MAX_COMMAND_OUTPUT), logComplete, List.copyOf(failures), baseline, List.of(), timeoutSeconds);
         synchronized (lock) {
             write(commandDirectory(session, run).resolve(evidence.id() + ".json"), evidence);
         }

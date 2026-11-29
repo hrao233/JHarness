@@ -18,17 +18,31 @@ before(async () => {
   searchForm = bundle.output[0].code;
 });
 
-for (const scenario of ['ask', 'durable', 'crash', 'cli']) test('browser workflow with ' + scenario,
+for (const scenario of ['ask', 'durable', 'crash', 'cli', 'dev-server-ask', 'dev-server-durable']) test('browser workflow with ' + scenario,
   { timeout: scenario === 'crash' ? 165000 : 90000 }, async t => {
     const cli = scenario === 'cli';
     const installed = ['ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA'].some(key =>
       process.env[key] && ['Microsoft/Edge/Application/msedge.exe','Google/Chrome/Application/chrome.exe']
         .some(file => require('node:fs').existsSync(path.join(process.env[key],file))));
     if (cli && !installed) return t.skip('CLI fallback requires an installed Edge or Chrome');
-    const permission = scenario === 'crash' ? 'durable' : scenario;
+    const devServer = scenario.startsWith('dev-server-');
+    const permission = scenario === 'crash' ? 'durable' : scenario.replace('dev-server-', '');
     const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'jharness-browser-'));
     const projectId = randomUUID(), sessionId = randomUUID(), runId = randomUUID();
     const requests = [], approvals = [], steps = [];
+    let devPort;
+    const devHost = scenario === 'dev-server-durable' ? '::1' : '127.0.0.1';
+    const devOrigin = () => 'http://' + (devHost === '::1' ? '[::1]' : devHost) + ':' + devPort;
+    if (devServer) {
+      const probe = createServer();
+      await new Promise(resolve => probe.listen(0, devHost, resolve));
+      devPort = probe.address().port;
+      await new Promise(resolve => probe.close(resolve));
+      await fs.writeFile(path.join(temp, 'dev.cjs'), `require('node:http').createServer((req, res) => {
+        res.setHeader('content-type', 'text/html');
+        res.end('<title>Fixture ready</title><button onclick="document.title=&quot;Verified in browser&quot;">Verify</button>');
+      }).listen(Number(process.argv[2]), process.argv[3], () => console.log('Fixture listening'));`);
+    }
     const server = createServer(async (req, res) => {
       if (req.url === '/fixture') {
         res.writeHead(200, { 'content-type': 'text/html;charset=utf-8' });
@@ -64,7 +78,19 @@ for (const scenario of ['ask', 'durable', 'crash', 'cli']) test('browser workflo
         ['browser_navigate', { url: 'https://denied.invalid/test' }],
         ['browser_navigate', { url: 'https://denied.invalid/retry' }]
       ] : [['browser_task', { task: 'Submit the fixture form and verify it', start_url: origin + '/fixture' }]];
-      const step = plan[results.length];
+      let step = plan[results.length];
+      if (devServer) {
+        const id = !child && results[0]?.content.match(/process_id: (bg_\w+)/)?.[1];
+        const workflow = child ? [
+          ['browser_snapshot', {}], ['browser_click', { ref: 1 }]
+        ] : [
+          ['start_background_command', { command: 'node dev.cjs ' + devPort + ' ' + devHost, wait_for_port: devPort }],
+          ['browser_task', { task: 'Click Verify', start_url: results[0]?.content.match(/可用 browser_task 访问 (https?:\/\/[^)]+)/)?.[1] }],
+          ['read_background_command', { process_id: id }],
+          ['stop_background_command', { process_id: id }]
+        ];
+        step = workflow[results.length];
+      }
       const delta = step && names.length ? { role: 'assistant', tool_calls: [{ index: 0, type: 'function',
         id: (child ? 'child' : 'main') + results.length, function: { name: step[0], arguments: JSON.stringify(step[1]) } }] }
         : { role: 'assistant', content: child ? 'Finished fixture' : 'Main finished' };
@@ -149,7 +175,21 @@ for (const scenario of ['ask', 'durable', 'crash', 'cli']) test('browser workflo
             await call('approve', { runId: m.runId, approvalId:m.data.id, allow: m.data.path !== 'https://denied.invalid' });
           })().catch(reject);
         }
-        if (m.event === 'done') resolve();
+        if (m.event === 'done' && devServer && m.data.status === 'suspended') {
+          (async () => {
+            const context = { projectId, sessionId, projectPath: temp };
+            const task = await call('task', context);
+            assert.equal(task.approvals.length, 1);
+            const [approval] = task.approvals;
+            assert.equal(approval.operation, 'start_background_command');
+            assert.ok(approval.after.includes('node dev.cjs ' + devPort));
+            assert.deepEqual(await call('listBackgroundProcesses', { projectId }), []);
+            approvals.push(approval);
+            await call('resumeTask', { ...context, turnId: task.turnId, runId: randomUUID(),
+              provider: 'compatible', model: 'fixture', key: 'fixture', baseUrl: origin + '/v1',
+              answers: { [approval.id]: true } });
+          })().catch(reject);
+        } else if (m.event === 'done') resolve();
       });
       });
     }
@@ -163,6 +203,24 @@ for (const scenario of ['ask', 'durable', 'crash', 'cli']) test('browser workflo
     await call('chat', { projectId, sessionId, projectPath:temp, runId, permission, provider:'compatible',
       model:'fixture', key:'fixture', baseUrl:origin + '/v1', message:'Verify form in browser' });
     await done;
+    if (devServer) {
+      const results = requests.findLast(r => r.tools?.some(tool => tool.function.name === 'browser_task'))
+        .messages.filter(m => m.role === 'tool').map(m => m.content);
+      assert.equal(results.length, 4);
+      assert.match(results[0], /LISTENING/);
+      assert.ok(results[0].includes(devOrigin()));
+      const facts = JSON.parse(results[1].split('[BROWSER_HOST_FACTS]').at(-1));
+      assert.equal(facts.finalTitle, 'Verified in browser');
+      assert.ok(facts.screenshotArtifacts.length);
+      assert.match(results[2], /Fixture listening/);
+      assert.match(results[3], /STOPPED/);
+      const [service] = await call('listBackgroundProcesses', { projectId });
+      assert.equal(service.status, 'STOPPED');
+      assert.equal(service.portReady, false);
+      assert.deepEqual(approvals.map(a => a.operation), ['start_background_command']);
+      await assert.rejects(fetch(devOrigin()));
+      return;
+    }
     if (scenario === 'crash') {
       await exits[0];
       java = launch();

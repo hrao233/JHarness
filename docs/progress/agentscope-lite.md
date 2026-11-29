@@ -267,7 +267,7 @@ npm run build:ui
 npm run package:win
 ```
 
-Last verified on 2026-11-16:
+The full release verification on 2026-11-16 produced these results:
 
 - `mvn -B -T1C clean verify`: 5088 tests, 0 failures, 0 errors, 56 skipped;
 - `npm test`: 9 tests, 0 failures;
@@ -287,6 +287,14 @@ first streamed chunk before the mock issues a file creation request. It checks
 the preview and file absence before clicking approval, checks the written bytes
 and final reply, then relaunches the app and reads the saved conversation. The
 fixture preconfigures the project directory.
+
+### Phase 3 desktop and backend acceptance (2026-11-29)
+
+- Approved PowerShell development servers run under project-scoped process IDs. Readiness and port occupancy checks cover IPv4 and IPv6 loopback. The tool returns the reachable URL or the running process ID and log instructions when startup takes longer than requested.
+- The desktop service panel receives lifecycle events, including natural exits and expiry. Users can inspect logs, open a ready service in the project browser and stop its process tree. Worktree removal requests project cleanup before deleting the directory. CLI approval prompts and suspended-task summaries include the command.
+- The review panel reads staged and unstaged Git changes and generates a copyable commit message. Saved auxiliary profiles supply the model and credentials for review, memory, compaction and commit generation. Commit requests use a separate executor so approvals and log reads remain available.
+
+The backend package command with `-Dtest=local.jharness.**` passed all 84 JHarness tests. The shaded JAR measured 10,045,258 bytes (9.58 MiB against a 24 MiB limit). `npm run build:ui` rebuilt the production bundle. `npm test` passed all 26 desktop, budget and E2E tests with zero skips. Browser E2E opened the URL reported by an IPv4 server after interactive approval and an IPv6-only server after durable resume, clicked the fixture page, read logs and verified port release. A separate Electron development-app smoke test selected a saved auxiliary profile, generated a message from staged and unstaged changes, and captured the copy action in a test clipboard sink.
 
 ## Follow-up Work
 

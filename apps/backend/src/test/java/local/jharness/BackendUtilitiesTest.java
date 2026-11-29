@@ -1,0 +1,95 @@
+package local.jharness;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.LinkedBlockingQueue;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class BackendUtilitiesTest {
+    @TempDir Path tempDir;
+
+    @Test
+    void cleansWrappedCommitMessageAndPreservesBullets() {
+        String message = "fix: 修复端口\n\n- IPv4\n- IPv6";
+        assertEquals(message, Backend.cleanCommitMessage("```text\n" + message + "\n```"));
+        assertEquals("fix: 引号", Backend.cleanCommitMessage("\"fix: 引号\""));
+        assertEquals("fix: 引号", Backend.cleanCommitMessage("'fix: 引号'"));
+        assertEquals(message, Backend.cleanCommitMessage(message));
+        assertEquals("", Backend.cleanCommitMessage(" \n "));
+        assertEquals("", Backend.cleanCommitMessage(null));
+    }
+
+    @Test
+    void normalizesApiRootsVersionsAndFullEndpoints() {
+        for (boolean deepseek : List.of(false, true)) {
+            String host = deepseek ? "https://api.deepseek.com" : "https://host";
+            for (String root : List.of("", "/"))
+                assertEquals(host + (deepseek ? "" : "/v1"), Backend.normalizeBaseUrl(URI.create(host + root), deepseek));
+            for (String version : List.of("/v1", "/api/v2")) {
+                for (String suffix : List.of("", "/", "/chat/completions", "/chat/completions/"))
+                    assertEquals(host + version, Backend.normalizeBaseUrl(URI.create(host + version + suffix), deepseek));
+            }
+        }
+    }
+
+    @Test
+    void commitRpcRoutesToSelectedEndpointModelAndKey() throws Exception {
+        var json = new ObjectMapper();
+        var received = new LinkedBlockingQueue<List<String>>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                var request = json.readTree(exchange.getRequestBody());
+                received.add(List.of(exchange.getRequestURI().getPath(), request.path("model").asText(),
+                        exchange.getRequestHeaders().getFirst("Authorization"), request.path("messages").toString()));
+                StringBuilder stream = new StringBuilder();
+                for (String piece : List.of("fix: ", "端口")) {
+                    var choice = Map.of("index", 0, "delta", Map.of("content", piece));
+                    stream.append("data: ").append(json.writeValueAsString(Map.of("id", "test",
+                            "object", "chat.completion.chunk", "choices", List.of(choice)))).append("\n\n");
+                }
+                byte[] bytes = stream.append("data: [DONE]\n\n").toString().getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        server.start();
+        var out = new ByteArrayOutputStream();
+        var backend = new Backend(new PrintStream(out, true, StandardCharsets.UTF_8), tempDir);
+        try {
+            String root = "http://127.0.0.1:" + server.getAddress().getPort();
+            var params = json.createObjectNode().put("provider", "compatible").put("baseUrl", root)
+                    .put("model", "primary").put("key", "primary-key").put("status", " M Demo").put("diff", "+change");
+            for (boolean aux : List.of(false, true)) {
+                String expected = aux ? "reviewer" : "primary";
+                if (aux) params.put("auxProvider", "compatible").put("auxModel", expected)
+                        .put("auxKey", "reviewer-key").put("auxBaseUrl", root + "/api/v2/chat/completions");
+                out.reset();
+                backend.handle(json.valueToTree(Map.of("id", "commit", "method", "generateCommitMessage", "params", params)));
+                var reply = json.readTree(out.toByteArray());
+                assertEquals("fix: 端口", reply.path("result").path("message").asText(), reply.toString());
+                assertEquals(expected, reply.path("result").path("model").asText());
+                var request = received.remove();
+                assertEquals(List.of(aux ? "/api/v2/chat/completions" : "/v1/chat/completions", expected,
+                        "Bearer " + expected + "-key"), request.subList(0, 3));
+                assertTrue(request.get(3).contains("+change") && request.get(3).contains("Demo"));
+            }
+        } finally {
+            server.stop(0);
+            backend.closeResources();
+        }
+    }
+}

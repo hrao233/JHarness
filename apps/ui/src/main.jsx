@@ -768,13 +768,14 @@ function App() {
     {panel === 'memory' && project && <MemoryPanel project={project} busy={!!run} errorText={errText}
       api={api} close={() => setPanel(null)} onAuto={enabled => setData(previous => ({ ...previous,
         projects: previous.projects.map(p => p.id === project.id ? { ...p, autoMemory: enabled } : p) }))}/>}
-    {panel && panel !== 'memory' && <NavigationPanel settingsOpen={showSettings} docked={docked} switchTool={setPanel} key={panel} panel={panel} close={() => setPanel(null)} projects={data.projects}
+    {panel && panel !== 'memory' && <NavigationPanel settingsOpen={showSettings} docked={docked} switchTool={setPanel} key={panel + '/' + project?.id} panel={panel} close={() => setPanel(null)} projects={data.projects}
+      openLink={openBrowserLink} modelId={modelId}
       reports={reports} reportError={reportError} refreshReports={refreshReports}
       rerunning={rerunning} rerunCommand={rerunCommand}
       project={project} session={session} bookmarks={bookmarks} openChat={openChat} removeBookmark={removeBookmark}
       copy={copy} addPart={part => appendParts([part])} busy={!!run} api={api} errorText={errText}
       onWorktreesChanged={worktreesChanged} openWorktree={target => select(target, target.sessions[0])}/>}
-    {showSettings && <ModelSettings models={data.models} defaultModelId={data.defaultModelId} selectedId={model?.id}
+    {showSettings && <ModelSettings models={data.models} defaultModelId={data.defaultModelId} auxModelId={data.auxModelId} selectedId={model?.id}
       close={() => setShowSettings(false)} onSave={({ savedModelId, ...state }) => {
         setData(state);
         setModelId(savedModelId);
@@ -791,7 +792,8 @@ function modelForm(value, defaultModelId) {
       || ['minimal', 'low', 'medium', 'high', 'xhigh'] };
 }
 
-function ModelSettings({ models, defaultModelId, selectedId, close, onSave }) {
+function ModelSettings({ models, defaultModelId, auxModelId, selectedId, close, onSave }) {
+  const [auxId, setAuxId] = useState(auxModelId || '');
   const [form, setForm] = useState(() => modelForm(models.find(value => value.id === selectedId), defaultModelId));
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
@@ -817,7 +819,7 @@ function ModelSettings({ models, defaultModelId, selectedId, close, onSave }) {
     setFailed(false);
     setStatus('');
     try {
-      const next = await (save ? api.saveModel(form) : api.testModel({ ...form, testEffort: selectedTestEffort,
+      const next = await (save ? api.saveModel({ ...form, auxModelId: auxId }) : api.testModel({ ...form, testEffort: selectedTestEffort,
         testFast: compatible && !!form.fastTier && testFast }));
       if (save) {
         onSave(next);
@@ -840,6 +842,11 @@ function ModelSettings({ models, defaultModelId, selectedId, close, onSave }) {
         setForm(modelForm(models.find(item => item.id === id), defaultModelId));
       }}><option value="">添加模型</option>{models.map(item =>
         <option value={item.id} key={item.id}>{item.model} · {item.provider === 'deepseek' ? 'DeepSeek 官方' : item.baseUrl}</option>)}
+      </select></label>}
+      {!!models.length && <label>辅助模型（记忆整理、上下文压缩、自动审查与提交说明）<select
+        value={auxId} disabled={busy} onChange={event => setAuxId(event.target.value)}>
+        <option value="">沿用当前模型策略</option>
+        {models.map(item => <option key={item.id} value={item.id}>{item.model} · {item.baseUrl}</option>)}
       </select></label>}
       <label>服务商<select value={form.provider} disabled={busy} onChange={event => {
         const provider = event.target.value;

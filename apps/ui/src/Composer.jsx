@@ -471,7 +471,8 @@ export function TaskRecovery({ task, blocked, canceling, resume, cancel }) {
 export function ApprovalCard({ item, decide, openBrowser, dismiss, disabled, dismissing, children }) {
   const takeover = item.operation === 'browser_takeover';
   const origin = item.operation === 'browser_origin';
-  const command = item.operation === 'run_command';
+  const background = item.operation === 'start_background_command';
+  const command = background || item.operation === 'run_command';
   const pluginTool = item.operation === 'plugin_tool';
   const plugin = item.operation === 'install_plugin';
   const web = item.operation === 'web_fetch' || item.operation === 'web_search';
@@ -481,7 +482,7 @@ export function ApprovalCard({ item, decide, openBrowser, dismiss, disabled, dis
   const interruption = item.interruptedFrom === 'PENDING' ? '等待批准时中断。'
     : item.interruptedFrom === 'APPROVED' ? '已记录批准，执行结果待核对。' : '此记录已中断，执行结果待核对。';
   return <div className="approval-card" role={!dismiss && children === undefined ? 'alert' : undefined}>
-    <div className="approval-title"><ShieldAlert size={18}/><strong>{command ? '运行 PowerShell 命令'
+    <div className="approval-title"><ShieldAlert size={18}/><strong>{background ? '启动后台服务' : command ? '运行 PowerShell 命令'
       : takeover ? '人工接管浏览器' : origin ? '访问外部站点'
       : pluginTool ? '运行外部插件工具' : plugin ? '安装并启用工具插件'
       : automation ? (item.operation === 'automation_create' ? '创建定时自动任务'

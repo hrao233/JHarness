@@ -37,7 +37,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import local.jharness.agent.AutomationStore;
+import local.jharness.agent.BackgroundProcessManager;
 import local.jharness.agent.ConversationRuntime;
 import local.jharness.agent.DurableApprovalStore;
 import local.jharness.agent.DurableConversation;
@@ -68,6 +73,8 @@ public final class Backend {
     private final Map<String, McpServerManager> projectMcpServers = new java.util.concurrent.ConcurrentHashMap<>();
     private final local.jharness.browser.BrowserHostRegistry browsers;
     private final AutomationStore automations;
+    private final BackgroundProcessManager backgroundProcesses = new BackgroundProcessManager(
+            summary -> event("", "background-changed", summary));
     private final ConversationRuntime conversations = new ConversationRuntime(this::event, Backend::describe);
     private final DurableConversation durableConversations =
             new DurableConversation(this::event, Backend::describe, conversations);
@@ -97,6 +104,7 @@ public final class Backend {
 
     private void run() throws Exception {
         var workers = Executors.newFixedThreadPool(4);
+        var commitWorkers = new ThreadPoolExecutor(0, 4, 30, TimeUnit.SECONDS, new SynchronousQueue<>());
         try (var reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
@@ -107,6 +115,12 @@ public final class Backend {
                     conversations.stop(runId);
                     durableConversations.stop(runId);
                     send(Map.of("id", request.path("id").asText(), "result", true));
+                } else if (request.path("method").asText().equals("generateCommitMessage")) {
+                    try {
+                        commitWorkers.execute(() -> handle(request));
+                    } catch (RejectedExecutionException busy) {
+                        send(Map.of("id", request.path("id").asText(), "error", "正在生成其他提交说明，请稍后重试。"));
+                    }
                 } else {
                     workers.submit(() -> handle(request));
                 }
@@ -114,12 +128,14 @@ public final class Backend {
         } finally {
             closeResources();
             workers.shutdownNow();
+            commitWorkers.shutdownNow();
         }
     }
 
     void closeResources() {
         conversations.close();
         durableConversations.close();
+        backgroundProcesses.close();
         browsers.close();
         projectPlugins.values().forEach(ExternalPluginManager::close);
         externalPlugins.close();
@@ -210,6 +226,15 @@ public final class Backend {
                 case "approve" -> conversations.approve(identifier(params, "runId"),
                         identifier(params, "approvalId"), params.path("allow").asBoolean(false));
                 case "listAutomations" -> automations.list(params.path("projectId").asText(""));
+                case "listBackgroundProcesses" -> backgroundProcesses.list(identifier(params, "projectId"));
+                case "readBackgroundProcess" -> backgroundProcesses.read(
+                        identifier(params, "projectId"),
+                        required(params, "processId"),
+                        params.path("tailLines").asInt(120));
+                case "stopBackgroundProcess" -> backgroundProcesses.stop(
+                        identifier(params, "projectId"), required(params, "processId"));
+                case "stopProjectBackgroundProcesses" -> backgroundProcesses.stopProject(identifier(params, "projectId"));
+                case "generateCommitMessage" -> generateCommitMessage(params);
                 case "listProjectFiles" -> ProjectTools.listVisibleFiles(
                         Path.of(required(params, "projectPath")).toRealPath(),
                         Math.min(3000, Math.max(50, params.path("limit").asInt(2000))));
@@ -640,8 +665,10 @@ public final class Backend {
                         .content(TextBlock.builder().text("").build()).build();
         var model = model(params);
         boolean autoMemory = params.path("autoMemory").asBoolean();
-        Model auxiliary =
-                autoMemory || permission.equals("assist") ? model(params, true) : model;
+        boolean hasExplicitAux = hasAuxiliaryModel(params);
+        Model auxiliary = hasExplicitAux
+                ? auxiliaryModel(params)
+                : (autoMemory || permission.equals("assist") ? model(params, true) : model);
         var local = pluginRegistry(params);
         var tools = new ArrayList<>(local.tools());
         var localIds = local.list().stream().map(ExternalPluginManager.Status::id).collect(java.util.stream.Collectors.toSet());
@@ -661,9 +688,12 @@ public final class Backend {
         var config = new ArrayList<String>();
         config.add(project.toString());
         config.add(permission);
-        for (String field : List.of("provider", "baseUrl", "model", "key", "effort", "serviceTier"))
+        for (String field : List.of("provider", "baseUrl", "model", "key", "effort", "serviceTier",
+                "auxProvider", "auxBaseUrl", "auxModel", "auxKey"))
             config.add(params.path(field).asText(""));
-        boolean vision = !params.path("provider").asText().equals("deepseek") || params.path("model").asText().equals("deepseek-flash");
+        boolean vision = !params.path("provider").asText().equals("deepseek")
+                || params.path("model").asText().equals("deepseek-flash")
+                || params.path("model").asText().toLowerCase(Locale.ROOT).contains("vl");
         config.add(Boolean.toString(vision));
         config.add(Boolean.toString(autoMemory));
         tools.stream()
@@ -679,7 +709,7 @@ public final class Backend {
         return new ConversationRuntime.Request(workspace(params), project, runtimeContext, message,
                 task, model, auxiliary, autoMemory, permission, List.copyOf(tools), local, browsers,
                 vision,
-                automations, fingerprint);
+                automations, fingerprint, backgroundProcesses, hasExplicitAux || autoMemory ? auxiliary : model);
     }
 
     private List<DurableApprovalStore.ApprovalRecord> listApprovals(JsonNode params) throws Exception {
@@ -745,6 +775,88 @@ public final class Backend {
         return RuntimeContext.builder().userId(USER_ID).sessionId(identifier(params, "sessionId")).build();
     }
 
+    private Map<String, Object> generateCommitMessage(JsonNode params) {
+        String status = params.path("status").asText("").strip();
+        String diff = params.path("diff").asText("").strip();
+        if (status.isEmpty() && diff.isEmpty()) {
+            throw new IllegalArgumentException("当前没有可提交的 Git 改动。");
+        }
+        String boundedStatus = status.length() <= 4_000 ? status : status.substring(0, 4_000) + "\n…[status 已截断]";
+        String boundedDiff = diff.length() <= 24_000 ? diff : diff.substring(0, 24_000) + "\n…[diff 已截断]";
+        String prompt = """
+                请根据以下 Git 状态与差异，生成一条简洁准确的 Conventional Commits 提交说明（如 `feat: ...`、`fix: ...`、`refactor: ...`、`docs: ...`、`test: ...`、`chore: ...`）。
+                要求：
+                1. 首行不超过 72 个字符，使用中文概括核心变更意图（保留关键英文类名、函数名或模块标识）；如果改动包含多项独立内容，可在空一行后补充 2~4 条精炼的 `- ` 要点。
+                2. 只输出提交说明正文，严禁包裹 ``` 代码块、引号或任何额外解释文字。
+
+                [git status]
+                """ + boundedStatus + "\n\n[git diff]\n" + boundedDiff;
+        Model targetModel = hasAuxiliaryModel(params) ? auxiliaryModel(params) : model(params, true);
+        var msg = Msg.builder()
+                .role(MsgRole.USER)
+                .content(TextBlock.builder().text(prompt).build())
+                .build();
+        String collected = targetModel.stream(List.of(msg), List.of(), GenerateOptions.builder().build())
+                .flatMapIterable(chunk -> chunk.getContent())
+                .ofType(TextBlock.class)
+                .map(TextBlock::getText)
+                .filter(java.util.Objects::nonNull)
+                .collect(java.util.stream.Collectors.joining())
+                .block(Duration.ofSeconds(35));
+        String cleaned = cleanCommitMessage(collected);
+        if (cleaned.isEmpty()) {
+            throw new IllegalStateException("模型未返回有效的提交说明。");
+        }
+        return Map.of("message", cleaned, "model", targetModel.getModelName());
+    }
+
+    static String cleanCommitMessage(String raw) {
+        if (raw == null) return "";
+        String s = raw.strip();
+        if (s.startsWith("```")) {
+            int firstNewline = s.indexOf('\n');
+            s = firstNewline >= 0 ? s.substring(firstNewline + 1) : s.substring(3);
+            if (s.endsWith("```")) {
+                s = s.substring(0, s.length() - 3);
+            }
+            s = s.strip();
+        }
+        if ((s.startsWith("\"") && s.endsWith("\"") && s.length() >= 2 && !s.contains("\n"))
+                || (s.startsWith("'") && s.endsWith("'") && s.length() >= 2 && !s.contains("\n"))) {
+            s = s.substring(1, s.length() - 1).strip();
+        }
+        return s;
+    }
+
+    private static boolean hasAuxiliaryModel(JsonNode params) {
+        return !params.path("auxModel").asText("").isBlank() && !params.path("auxKey").asText("").isBlank();
+    }
+
+    private Model auxiliaryModel(JsonNode params) {
+        var auxNode = json.createObjectNode();
+        auxNode.put("provider", params.path("auxProvider").asText("compatible"));
+        auxNode.put("baseUrl", params.path("auxBaseUrl").asText(""));
+        auxNode.put("model", required(params, "auxModel"));
+        auxNode.put("key", required(params, "auxKey"));
+        return model(auxNode, true);
+    }
+
+    static String normalizeBaseUrl(URI base, boolean deepseek) {
+        String str = base.toString();
+        while (str.endsWith("/")) {
+            str = str.substring(0, str.length() - 1);
+        }
+        if (str.endsWith("/chat/completions")) {
+            str = str.substring(0, str.length() - "/chat/completions".length());
+        }
+        URI trimmed = URI.create(str);
+        String path = trimmed.getPath();
+        if (!deepseek && (path == null || path.isEmpty())) {
+            return str + "/v1";
+        }
+        return str;
+    }
+
     private Model model(JsonNode params) {
         return model(params, false);
     }
@@ -760,11 +872,16 @@ public final class Backend {
         }
         var options = GenerateOptions.builder();
         String id;
-        URI base = URI.create(deepseek ? params.path("baseUrl").asText("https://api.deepseek.com") : required(params, "baseUrl"));
+        String defaultBase = deepseek ? "https://api.deepseek.com" : "";
+        String rawBase = deepseek
+                ? (params.path("baseUrl").asText(defaultBase).isBlank() ? defaultBase : params.path("baseUrl").asText(defaultBase).strip())
+                : required(params, "baseUrl");
+        URI base = URI.create(rawBase);
         if (!("https".equals(base.getScheme()) || "http".equals(base.getScheme())) || base.getHost() == null
                 || base.getUserInfo() != null || base.getQuery() != null || base.getFragment() != null)
             throw new IllegalArgumentException("请输入有效的 HTTP 或 HTTPS Base URL。");
-        context.baseUrl(base.toString());
+        String normalizedBase = normalizeBaseUrl(base, deepseek);
+        context.baseUrl(normalizedBase);
         if (deepseek) {
             id = "deepseek:" + required(params, "model");
             if (!List.of("default", "none", "low", "high", "max").contains(effort)) {
@@ -772,9 +889,8 @@ public final class Backend {
             }
             if (reviewer || !effort.equals("default")) context.enableThinking(!reviewer && !effort.equals("none"));
         } else {
-            context.endpointPath("/chat/completions");
             id = "openai:" + required(params, "model");
-            context.baseUrl(base.toString()).endpointPath("/chat/completions");
+            context.endpointPath("/chat/completions");
             if (!List.of("default", "none", "minimal", "low", "medium", "high", "xhigh", "max").contains(effort)) {
                 throw new IllegalArgumentException("无效的兼容接口推理强度。");
             }

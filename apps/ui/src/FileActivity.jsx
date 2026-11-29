@@ -3,6 +3,7 @@ import { ChevronRight, FolderSearch } from 'lucide-react';
 
 const actions = new Map([
   ['read_file', '读文件'], ['list_files', '列目录'],
+  ['list_background_commands', '列出后台服务'], ['read_background_command', '查看后台服务日志'],
   ['search_files', '搜索文件名'], ['search_text', '搜索文本'],
   ['agent_spawn', '子代理探索'], ['agent_send', '追问子代理'], ['agent_list', '查看子代理'],
   ['plan_write', '保存实施方案'], ['plan_enter', '进入规划模式']
@@ -35,7 +36,7 @@ export function groupFileActivity(rows) {
 function target(call) {
   try {
     const args = JSON.parse(call.args);
-    const label = args.task || args.message || args.query || args.path || args.agent_id;
+    const label = args.task || args.message || args.query || args.path || args.agent_id || args.process_id;
     return typeof label === 'string' ? label.replace(/\s+/g, ' ').trim().slice(0, 90) : '';
   } catch {
     // Arguments may arrive in several stream events.

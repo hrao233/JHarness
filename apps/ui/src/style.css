@@ -404,6 +404,14 @@ h1{margin:0;font-weight:650;letter-spacing:-.045em;font-size:30px}
 .outcome-unknown{background:#f5f0df;color:#725b2a}
 .command-evidence>small{display:block;margin:3px 0 0 23px;color:var(--muted);font-size:11px}
 .command-output{margin:5px 0 0 23px;font-size:12px}
+.command-card{display:grid;gap:8px;margin:10px 0;padding:12px;border:1px solid var(--line);border-radius:8px;min-width:0}
+.command-card header,.process-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.command-card header{justify-content:space-between}
+.process-command{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.process-meta,.command-card header span{font-size:12px;color:var(--muted)}
+.command-card .command-output{margin:0}
+.commit-message{margin:10px 0}
+.commit-message pre{white-space:pre-wrap}
 .command-output summary{cursor:pointer;color:var(--muted)}
 .command-output pre{max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#f5f6f3;border-radius:6px;padding:8px;font-size:11px}
 .artifact-row,.report-checkpoint{display:flex;align-items:center;gap:7px;padding:6px 0;border-top:1px dashed #ecece7;min-width:0}

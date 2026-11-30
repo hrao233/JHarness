@@ -61,6 +61,15 @@ public final class Backend {
     private final ObjectMapper json = new ObjectMapper();
     private final PrintStream protocol;
     private final Object executionLock = new Object();
+
+    /**
+     * Total time granted to live turns for a graceful shutdown.
+     *
+     * <p>The desktop grants a 5s exit window; keeping the interrupt-and-release phase inside 1.5s
+     * leaves room for resource teardown and process exit, so a normal window close never leaves a
+     * session writer lease behind.
+     */
+    static final Duration SHUTDOWN_WINDOW = Duration.ofMillis(1500);
     private final java.util.Set<String> durableRuns = new java.util.HashSet<>();
     private final Map<String, String> executingSessions = new java.util.HashMap<>();
     private final Map<String, String> rerunningSessions = new java.util.HashMap<>();
@@ -79,7 +88,8 @@ public final class Backend {
     private final DurableConversation durableConversations =
             new DurableConversation(this::event, Backend::describe, conversations);
 
-    private record ChatMessage(String id, String role, String text, String thinking, String timestamp, int turn) {}
+    private record ChatMessage(String id, String role, String text, String thinking, String timestamp,
+            int turn, boolean interrupted) {}
     private record Bookmark(String id, String projectId, String sessionId, String messageId,
             int turn, String role, String text) {}
     private record SearchMatch(String projectId, String sessionId, String messageId, String excerpt) {}
@@ -133,14 +143,24 @@ public final class Backend {
     }
 
     void closeResources() {
+        // Interrupt live turns first and give them a bounded window to write their terminal
+        // records and release the session writer lease. Without this the desktop's next start
+        // waits out the two minute lease left by an abrupt kill.
+        long deadline = System.nanoTime() + SHUTDOWN_WINDOW.toNanos();
+        conversations.shutdown(remaining(deadline));
+        durableConversations.close(remaining(deadline));
         conversations.close();
-        durableConversations.close();
         backgroundProcesses.close();
         browsers.close();
         projectPlugins.values().forEach(ExternalPluginManager::close);
         externalPlugins.close();
         projectMcpServers.values().forEach(McpServerManager::close);
         globalMcpServers.close();
+    }
+
+    private static Duration remaining(long deadline) {
+        long nanos = deadline - System.nanoTime();
+        return nanos <= 0 ? Duration.ZERO : Duration.ofNanos(nanos);
     }
 
     void handle(JsonNode request) {
@@ -221,6 +241,14 @@ public final class Backend {
                         "verifyJsonCriterion".equals(request.path("method").asText()));
                 case "steer" -> durableConversations.steer(
                         identifier(params, "runId"), required(params, "message"));
+                case "stopSubagent" -> stopSubagent(params);
+                case "subagents" -> {
+                    var workspace = workspace(params);
+                    var sessionId = identifier(params, "sessionId");
+                    var active = new ArrayList<>(durableConversations.liveSubagents(workspace, sessionId));
+                    active.addAll(conversations.liveSubagents());
+                    yield List.copyOf(active);
+                }
                 case "approvals" -> listApprovals(params);
                 case "dismissApproval" -> dismissApproval(params);
                 case "approve" -> conversations.approve(identifier(params, "runId"),
@@ -263,10 +291,22 @@ public final class Backend {
     private List<ChatMessage> history(JsonNode params) throws Exception {
         var context = context(params);
         var log = ConversationRuntime.openSession(workspace(params), context);
-        return visibleHistory(SessionViews.transcript(log));
+        return visibleHistory(SessionViews.transcript(log), SessionViews.interruptedDrafts(log));
     }
 
     private List<ChatMessage> visibleHistory(SessionViews.Transcript transcript) {
+        return visibleHistory(transcript, List.of());
+    }
+
+    /**
+     * Builds the desktop transcript, appending a partially streamed reply when one exists.
+     *
+     * <p>{@code model/chunk} events are committed while a reply streams, so an interrupted turn
+     * still owns the text the user already saw. It is projected as one explicitly interrupted
+     * assistant message so reopening the session shows the real content instead of an empty gap.
+     */
+    private List<ChatMessage> visibleHistory(
+            SessionViews.Transcript transcript, List<SessionViews.InterruptedDraft> drafts) {
         var history = new ArrayList<ChatMessage>();
         int turn = 0;
         for (Msg message : transcript.messages()) {
@@ -281,7 +321,18 @@ public final class Backend {
                     .filter(java.util.Objects::nonNull)
                     .collect(java.util.stream.Collectors.joining());
             history.add(new ChatMessage(message.getId(), user ? "user" : "assistant", text,
-                    thinking, message.getTimestamp(), turn));
+                    thinking, message.getTimestamp(), turn, false));
+        }
+        for (var draft : drafts) {
+            if (draft.empty()) continue;
+            history.add(new ChatMessage(
+                    draft.messageId(),
+                    "assistant",
+                    draft.text(),
+                    draft.thinking(),
+                    "",
+                    Math.max(1, turn),
+                    true));
         }
         return history;
     }
@@ -470,16 +521,39 @@ public final class Backend {
     }
 
     private boolean resumeTask(JsonNode params) throws Exception {
+        String turnId = identifier(params, "turnId");
         durableConversations.resume(
-                request(params, "durable", false), identifier(params, "turnId"), answers(params));
+                request(params, resumePermission(params, turnId), false), turnId, answers(params));
         return true;
+    }
+
+    /**
+     * Resolves the permission mode a resumed turn must keep.
+     *
+     * <p>The caller's explicit choice wins; otherwise the mode recorded with the turn's input is
+     * used, so resuming never silently widens or narrows the original approval policy. Sessions
+     * written before the mode was recorded fall back to the historical durable behaviour.
+     */
+    private String resumePermission(JsonNode params, String turnId) throws Exception {
+        String requested = params.path("permission").asText("");
+        if (List.of("ask", "assist", "plan", "full", "durable", "create").contains(requested))
+            return requested;
+        var log = ConversationRuntime.openSession(workspace(params), context(params));
+        var inputs = io.agentscope.core.session.SessionTurns.read(log).inputs().get(turnId);
+        String recorded = DurableConversation.permission(inputs);
+        return recorded.isBlank() ? "durable" : recorded;
     }
 
     private Object currentTask(JsonNode params) throws Exception {
         var workspace = workspace(params);
-        var live = durableConversations.liveBrowserTask(workspace,identifier(params,"sessionId"));
-        return live.isEmpty() ? DurableConversation.task(
-                ConversationRuntime.openSession(workspace, context(params))) : live;
+        String sessionId = identifier(params, "sessionId");
+        var live = durableConversations.liveBrowserTask(workspace,sessionId);
+        if (!live.isEmpty()) return live;
+        var log = ConversationRuntime.openSession(workspace, context(params));
+        var task = durableConversations.describeTask(workspace, sessionId, log);
+        if (!task.isEmpty()) return task;
+        List<Map<String, Object>> live_ = durableConversations.liveSubagents(workspace, sessionId);
+        return live_.isEmpty() ? Map.of() : Map.of("subagents", live_);
     }
 
     private List<Map<String, Object>> listTasks(JsonNode params) throws Exception {
@@ -494,7 +568,7 @@ public final class Backend {
             var workspace = workspace(session);
             var live = durableConversations.liveBrowserTask(workspace, sessionId);
             var log = ConversationRuntime.openSession(workspace, sessionContext);
-            for (var task : DurableConversation.taskList(log)) {
+            for (var task : durableConversations.describeTasks(workspace, sessionId, log)) {
                 if (!task.actionable()) continue;
                 var value = new LinkedHashMap<String, Object>();
                 value.put("projectId", projectId);
@@ -508,6 +582,8 @@ public final class Backend {
                 value.put("approvals", task.approvals());
                 value.put("uncertain", task.uncertain());
                 value.put("uncertainCalls", task.uncertainCalls());
+                value.put("permission", task.permission());
+                value.put("leaseSeconds", task.leaseSeconds());
                 if (task.turnId().equals(live.get("turnId"))) value.putAll(live);
                 result.add(value);
             }
@@ -524,7 +600,7 @@ public final class Backend {
     private boolean reconcileTask(JsonNode params) throws Exception {
         String turn = identifier(params, "turnId");
         var decisions = answers(params);
-        var request = request(params, "durable", false);
+        var request = request(params, resumePermission(params, turn), false);
         var log = ConversationRuntime.openSession(request.workspace(), request.context());
         var task = DurableConversation.taskList(log).stream().filter(t -> t.turnId().equals(turn))
                 .findFirst().orElseThrow(() -> new IllegalArgumentException("找不到待核对任务。"));
@@ -660,7 +736,7 @@ public final class Backend {
         var project = Path.of(required(params, "projectPath")).toRealPath();
         String task = requireInput ? required(params, "message") : "";
         var message = requireInput
-                ? userMessage(params)
+                ? userMessage(params, permission)
                 : Msg.builder().role(MsgRole.USER)
                         .content(TextBlock.builder().text("").build()).build();
         var model = model(params);
@@ -716,11 +792,27 @@ public final class Backend {
         return conversations.listApprovals(workspace(params));
     }
 
+    /**
+     * Stops one running subagent and everything it started.
+     *
+     * <p>The identifier may be the child session id or the full {@code parent/role/session} source
+     * path the desktop already received, so the UI never has to guess internal handles.
+     */
+    private boolean stopSubagent(JsonNode params) throws Exception {
+        String subagentId = identifier(params, "subagentId");
+        String runId = params.path("runId").asText("");
+        String sessionId = params.path("sessionId").asText("");
+        if (!sessionId.isBlank()) {
+            if (durableConversations.stopSubagent(workspace(params), sessionId, subagentId)) return true;
+        }
+        return conversations.stopSubagent(runId, subagentId);
+    }
+
     private boolean dismissApproval(JsonNode params) throws Exception {
         return conversations.dismissApproval(workspace(params), identifier(params, "approvalId"));
     }
 
-    private Msg userMessage(JsonNode params) {
+    private Msg userMessage(JsonNode params, String permission) {
         String text = required(params, "message");
         var blocks = new ArrayList<ContentBlock>();
         blocks.add(TextBlock.builder().text(text).build());
@@ -742,7 +834,10 @@ public final class Backend {
         }
         String display = labels.isEmpty() ? text : text + "\n\n" + String.join(" · ", labels);
         return Msg.builder().id(identifier(params, "runId")).role(MsgRole.USER).content(blocks)
-                .metadata(Map.of("jharnessDisplay", display)).build();
+                .metadata(Map.of(
+                        "jharnessDisplay", display,
+                        DurableConversation.PERMISSION_METADATA, permission))
+                .build();
     }
 
     private Path workspace(JsonNode params) throws Exception {

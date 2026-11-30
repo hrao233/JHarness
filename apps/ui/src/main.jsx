@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Globe, ChevronDown, ChevronRight, CircleHelp, FolderOpen, FolderPlus, House, MessageSquare, Plus, X, PanelLeft, PanelRight, Settings, SquarePen, Terminal, FileText } from 'lucide-react';
 import { ApprovalCard, Composer, InterruptedApprovals, TaskRecovery, effortLabels } from './Composer.jsx';
-import { Conversation } from './Conversation.jsx';
+import { Conversation, applySubagentEvent, clearInterruptedDrafts, markSubagentStopped } from './Conversation.jsx';
 import { Navigation, NavigationPanel, inspectorTools } from './Navigation.jsx';
 import { MemoryPanel } from './MemoryPanel.jsx';
 import './style.css';
@@ -254,6 +254,13 @@ function App() {
         setPhase(null);
         setApprovals([]);
         if (data.status && selection.current === current.selection) void loadTask(current.selection);
+        if (current.resumed && selection.current === current.selection) {
+          // A continuation replaces the interrupted turn, so reload the authoritative transcript.
+          setItems(previous => clearInterruptedDrafts(previous));
+          api.history(current.selection.project, current.selection.session).then(history => {
+            if (selection.current === current.selection && !running.current) setItems(history);
+          }).catch(() => {});
+        }
         return;
       }
       if (event === 'approval') return setApprovals(previous => [...previous, data]);
@@ -310,14 +317,8 @@ function App() {
               text: event !== 'text' ? data.text : (!item.text || data.replyId === item.replyId) ? item.text + data.delta : data.delta }
             : value);
         }
-        if (event === 'subagent-step') {
-          const targetIndex = previous.findLastIndex(item => item.role === 'tool'
-            && item.runId === current.id && ['agent_spawn', 'agent_send'].includes(item.name)
-            && ['待执行', '执行中', 'RUNNING'].includes(item.status));
-          if (targetIndex < 0) return previous;
-          return previous.map((item, i) => i === targetIndex
-            ? { ...item, liveOutput: ((item.liveOutput ? item.liveOutput + '\n' : '') + '· ' + data.name).slice(-4000) }
-            : item);
+        if (event === 'subagent-start' || event === 'subagent-step' || event === 'subagent-end') {
+          return applySubagentEvent(previous, event, data);
         }
         if (event === 'tool-start') {
           return [...previous, { role: 'tool', id: current.id + ':' + step + ':' + data.toolId, toolId: data.toolId,
@@ -599,13 +600,27 @@ function App() {
     else api.stop(current.id).catch(error => setNotice(errText(error)));
   }
 
+  async function stopSubagent(item) {
+    if (!project || !session || !item?.subagentId) return;
+    // Switch the card immediately; the backend's terminal subagent-end confirms it.
+    setItems(previous => markSubagentStopped(previous, item.subagentId));
+    try {
+      const stopped = await api.stopSubagent(project.id, session.id, run || null, item.subagentId);
+      if (!stopped) throw new Error('该子代理已结束或无法停止。');
+    } catch (error) {
+      setItems(previous => previous.map(value => value.id === item.id
+        ? { ...value, status: item.status || 'RUNNING' } : value));
+      setNotice(errText(error));
+    }
+  }
+
   async function resumeTask(answers, outcomes = {}) {
     const target = selection.current;
     if (!target?.session || !task || running.current || taskPending || taskError || cancelingTask) return;
     if (task.uncertain && !Object.keys(outcomes).length) return;
     if (!model?.hasKey) return setShowSettings(true);
     const id = crypto.randomUUID();
-    const reservation = { id, selection: target, submitting: true };
+    const reservation = { id, selection: target, submitting: true, resumed: true };
     running.current = reservation;
     setRun(id);
     setNotice('');
@@ -617,6 +632,8 @@ function App() {
       if (result === false) {
         throw new Error('任务状态已更新，请查看当前任务。');
       }
+      // The continuation replaces the interrupted turn, so its draft must not linger beside it.
+      setItems(previous => clearInterruptedDrafts(previous));
       reservation.submitting = false;
       setJump({ turn: 'latest' });
       if (reservation.stopRequested && running.current === reservation) await api.stop(id);
@@ -756,7 +773,7 @@ function App() {
         copy={copy} quote={run || loading ? null : quote} saved={bookmarks} onSave={saveBookmark}
         onFork={run || loading ? null : forkMessage}
         openLink={project ? openBrowserLink : null}
-        run={run} jump={jump} scroll={scroll}>
+        run={run} jump={jump} scroll={scroll} stopSubagent={stopSubagent}>
           {!items.length && !loading && <div className="welcome">
             <div className="welcome-icon">{defaultWorkspace ? <House size={30} strokeWidth={1.8}/> : <Terminal size={30} strokeWidth={1.8}/>}</div>
             <h1>{project ? (defaultWorkspace ? '默认工作区已就绪' : '从哪里开始？') : '打开项目，开始工作'}</h1>
@@ -783,7 +800,8 @@ function App() {
         {!run && task?.liveRunId && task.approvals.map(item => <ApprovalCard key={item.id} item={item}
           openBrowser={() => setPanel('browser')} decide={decide}/>)}
         {!run && task && !task.liveRunId && <TaskRecovery key={task.turnId} task={task} canceling={cancelingTask}
-          blocked={taskPending || !!taskError || cancelingTask} resume={resumeTask} cancel={cancelTask}/>}
+          blocked={taskPending || !!taskError || cancelingTask} resume={resumeTask} cancel={cancelTask}
+          refresh={() => { if (!running.current && selection.current) void loadTask(selection.current); }}/>}
         {taskError && <div className="notice" role="alert">无法读取任务状态。{taskError}
           <button type="button" onClick={() => loadTask(selection.current)}>重试</button></div>}
         {project && <InterruptedApprovals key={project.id} projectId={project.id} api={api} errorText={errText}/>}

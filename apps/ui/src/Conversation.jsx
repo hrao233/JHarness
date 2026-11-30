@@ -54,7 +54,7 @@ function renderUserText(text, openLink) {
 }
 
 export function Conversation({ items, sessionId, children, status, copy, quote, saved, onSave, onFork,
-    openLink, run, jump, scroll }) {
+    openLink, run, jump, scroll, stopSubagent }) {
   const rail = useRef(null);
   const thread = useRef(null);
   const follow = useRef(true);
@@ -176,6 +176,9 @@ export function Conversation({ items, sessionId, children, status, copy, quote, 
         {groupFileActivity(rows).map(({ item, turn, index, calls }) => calls
           ? <FileActivity key={'activity:' + (item.id || index)} calls={calls} run={run}
               onInspect={() => { follow.current = false; }}/>
+          : item.role === 'subagent'
+          ? <SubagentCard key={item.id} item={item}
+              onStop={stopSubagent && item.status === 'RUNNING' ? () => stopSubagent(item) : null}/>
           : item.role === 'browser'
           ? <div className="browser-step" key={item.id}><strong>浏览器 · 第 {item.step} 步</strong>
             <span>{item.action}</span>{(() => {
@@ -201,6 +204,102 @@ export function Conversation({ items, sessionId, children, status, copy, quote, 
 }
 
 const toolLabels = { start_background_command: '启动后台服务', stop_background_command: '停止后台服务' };
+
+export const subagentRoles = {
+  explore: '探索子代理',
+  'general-purpose': '探索子代理',
+  verifier: '验证子代理',
+  worker: '实现子代理'
+};
+
+/**
+ * Reduces a subagent protocol event into the conversation item list.
+ *
+ * <p>Pure so the desktop test can drive the real event sequence without a React renderer, and so
+ * the reducer can never shadow the accumulator it reads from.
+ */
+export function applySubagentEvent(items, event, data) {
+  const id = 'subagent:' + data.id;
+  const existing = items.find(item => item.id === id);
+  const finished = event === 'subagent-end';
+  const item = {
+    id,
+    role: 'subagent',
+    subagentId: data.id,
+    agentRole: data.role || existing?.agentRole || '',
+    task: data.task || existing?.task || '',
+    step: data.step ?? existing?.step ?? 0,
+    tool: data.name || existing?.tool || '',
+    status: finished ? (data.status || 'SUCCESS') : 'RUNNING',
+    startedAt: existing?.startedAt || data.startedAt || Date.now(),
+    durationMs: finished
+      ? (data.durationMs ?? Date.now() - (existing?.startedAt || Date.now()))
+      : (existing?.durationMs ?? 0),
+    result: finished ? (data.result || '') : (existing?.result || '')
+  };
+  return existing
+    ? items.map(value => value.id === id ? { ...value, ...item } : value)
+    : [...items, item];
+}
+
+/** Marks a live subagent card as stopped, matching the backend's terminal event. */
+export function markSubagentStopped(items, subagentId) {
+  const id = 'subagent:' + subagentId;
+  return items.map(item => {
+    if (item.id !== id || item.status !== 'RUNNING') return item;
+    return {
+      ...item,
+      status: 'CANCELLED',
+      durationMs: Date.now() - (item.startedAt || Date.now())
+    };
+  });
+}
+
+/**
+ * Removes the "generation was interrupted" drafts, which only describe a turn that is over.
+ *
+ * <p>Resuming a task replaces that turn with a real streamed reply, so keeping the draft would show
+ * the same content twice.
+ */
+export function clearInterruptedDrafts(items) {
+  return items.filter(item => item.interrupted !== true);
+}
+
+const subagentStates = {
+  RUNNING: '运行中',
+  SUCCESS: '已完成',
+  ERROR: '失败',
+  CANCELLED: '已停止'
+};
+
+function seconds(value) {
+  const ms = Number(value) || 0;
+  return ms >= 1000 ? (ms / 1000).toFixed(ms >= 10000 ? 0 : 1) + ' 秒' : Math.round(ms) + ' 毫秒';
+}
+
+export function SubagentCard({ item, onStop }) {
+  const [open, setOpen] = useState(false);
+  const label = subagentRoles[item.agentRole] || item.agentRole || '子代理';
+  const state = subagentStates[item.status] || item.status || '运行中';
+  const running = item.status === 'RUNNING';
+  const current = running
+    ? [item.tool, item.step ? '第 ' + item.step + ' 步' : ''].filter(Boolean).join(' · ')
+    : '';
+  return <section className={'subagent-card subagent-' + String(item.status || 'RUNNING').toLowerCase()}
+    aria-label={label + ' ' + state}>
+    <div className="subagent-head">
+      <span className="subagent-role">{label}</span>
+      <span className={'subagent-status' + (running ? ' running' : '')}>{state}</span>
+      <small className="subagent-elapsed">{seconds(item.durationMs)}</small>
+      {onStop && <button type="button" className="secondary subagent-stop" onClick={onStop}>停止子代理</button>}
+    </div>
+    {!!item.task && <p className="subagent-task" title={item.task}>{item.task}</p>}
+    {current && <div className="subagent-current">进行中 · {current}</div>}
+    {!running && <button type="button" className="subagent-toggle" aria-expanded={open}
+      onClick={() => setOpen(!open)}>{open ? '收起结论' : '查看结论'}</button>}
+    {!running && open && <pre className="subagent-result" tabIndex={0}>{item.result || '（子代理未返回内容）'}</pre>}
+  </section>;
+}
 
 function ToolRecord({ item }) {
   const [open, setOpen] = useState(false);
@@ -238,7 +337,10 @@ function Message({ item, turn, bookmark, copy, quote, onSave, onFork, openLink, 
   return <article className={'message ' + (user ? 'message-user' : 'message-assistant')}
     data-prompt={user ? turn : undefined} data-message-id={item.id} data-turn={turn}
     aria-label={user ? '用户消息 ' + turn : '助手回复'}>
-    {!user && item.thinking && <details className="thinking-block" open={!item.text || undefined}>
+    {item.interrupted && <p className="interrupted-note" role="status">
+      生成已中断，下面是关闭前已生成的内容。可在下方继续。
+    </p>}
+    {!user && item.thinking && <details className="thinking-block" open={!item.text || item.interrupted || undefined}>
       <summary>思考过程</summary>
       <pre>{item.thinking}</pre>
     </details>}

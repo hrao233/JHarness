@@ -228,12 +228,14 @@ for (const scenario of ['ask', 'durable', 'crash', 'cli', 'dev-server-ask', 'dev
       exits.push(once(java, 'exit'));
       const resumed = watch();
       const ctx = { projectId, sessionId, projectPath:temp };
-      // The old writer's durable lease can remain valid for two minutes after a crash.
+      // The old writer's durable lease can remain valid for two minutes after a crash. The task is
+      // already reported as interrupted with the remaining wait, so wait for the lock to clear
+      // before reconciling (which needs the session writer).
       let task;
       const deadline = Date.now() + 135000;
       do {
         task = await call('task',ctx);
-        if (task.status === 'interrupted') break;
+        if (task.status === 'interrupted' && Number(task.leaseSeconds) === 0) break;
         await new Promise(resolve => setTimeout(resolve,1000));
       } while (Date.now() < deadline);
       assert.equal(task.uncertain, true);

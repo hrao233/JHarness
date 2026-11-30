@@ -2,6 +2,7 @@ package local.jharness.agent;
 
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
@@ -22,6 +23,7 @@ import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.session.AgentSession;
 import io.agentscope.harness.agent.session.SessionAnswer;
 import io.agentscope.harness.agent.tools.ToolsConfig;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -46,7 +48,15 @@ public final class DurableConversation implements AutoCloseable {
             "edit_file", "create_file", "delete_file", "move_file", "apply_patch",
             "run_command", "start_background_command", "web_fetch", "web_search",
             "automation_create", "automation_update", "automation_delete");
+
+    /** Tools that mutate project files; their approval rules follow the permission mode. */
+    static final List<String> WRITE_TOOLS = List.of(
+            "edit_file", "create_file", "delete_file", "move_file", "apply_patch");
+
     private static final int MAX_TITLE_LENGTH = 96;
+
+    /** Default wait for live turns to settle during application shutdown. */
+    private static final Duration CLOSE_BUDGET = Duration.ofSeconds(2);
 
     public record Approval(String id, String operation, String path, String before, String after) {}
 
@@ -61,7 +71,9 @@ public final class DurableConversation implements AutoCloseable {
             String title,
             List<Approval> approvals,
             boolean uncertain,
-            List<UncertainCall> uncertainCalls) {
+            List<UncertainCall> uncertainCalls,
+            String permission,
+            long leaseSeconds) {
         public boolean actionable() {
             return !List.of("completed", "cancelled", "rejected", "failed").contains(status);
         }
@@ -70,6 +82,9 @@ public final class DurableConversation implements AutoCloseable {
             return status.equals("queued");
         }
     }
+
+    /** Permission recorded with a turn's input, so a resumed turn keeps the original mode. */
+    public static final String PERMISSION_METADATA = "jharnessPermission";
 
     private record TaskLease(SessionRuntime runtime, AgentSession.Task task) {}
 
@@ -109,7 +124,9 @@ public final class DurableConversation implements AutoCloseable {
         if (!pending.actionable()) throw new IllegalArgumentException("此任务已结束，不能继续。");
         var head = log.head();
         if (head.owner() != null && head.leaseUntil() > System.currentTimeMillis()) {
-            throw new IllegalStateException("先前的执行仍持有会话写入权，请稍后重试。");
+            long seconds = Math.max(1L, (head.leaseUntil() - System.currentTimeMillis() + 999) / 1000);
+            throw new IllegalStateException(
+                    "先前的执行仍持有会话写入权，约 " + seconds + " 秒后可继续。");
         }
         var needed = pending.approvals().stream()
                 .map(Approval::id)
@@ -138,22 +155,67 @@ public final class DurableConversation implements AutoCloseable {
 
     /** The command shown for a session navigation entry. A suspended turn outranks a later queue. */
     public static Object task(SessionLog log) {
-        return taskList(log).stream()
+        return asMapMap(taskList(log).stream()
                 .filter(TaskView::actionable)
                 .filter(value -> !value.queued() && !value.status().equals("running"))
                 .reduce((first, second) -> second)
-                .<Object>map(DurableConversation::asMap)
-                .orElseGet(Map::of);
+                .orElse(null));
+    }
+
+    private static Map<String, Object> asMapMap(TaskView task) {
+        return task == null ? Map.of() : asMap(task);
+    }
+
+    /**
+     * Projects one session's resumable task, hiding a writer lease this process still owns.
+     *
+     * <p>A lease left by a killed process is real and must be surfaced with its remaining wait; a
+     * lease held by a live runtime of this process is already reported through the run status, so
+     * reporting it again would show a bogus countdown on a healthy conversation.
+     */
+    public Map<String, Object> describeTask(
+            java.nio.file.Path workspace, String sessionId, SessionLog log) {
+        var view = taskList(log, local(workspace, sessionId)).stream()
+                .filter(TaskView::actionable)
+                .filter(value -> !value.queued() && !value.status().equals("running"))
+                .reduce((first, second) -> second)
+                .orElse(null);
+        return view == null ? Map.of() : asMap(view);
+    }
+
+    /** Every actionable task of one session, with this process's own leases hidden. */
+    public List<TaskView> describeTasks(
+            java.nio.file.Path workspace, String sessionId, SessionLog log) {
+        return taskList(log, local(workspace, sessionId));
+    }
+
+    private boolean local(java.nio.file.Path workspace, String sessionId) {
+        var runtime = runtimes.get(workspace.resolve(sessionId).toString());
+        return runtime != null && !runtime.closed.get();
     }
 
     /** Project every execution command into a task view, deduplicated by turn. */
     public static List<TaskView> taskList(SessionLog log) {
+        return taskList(log, true);
+    }
+
+    /**
+     * Projects tasks while knowing whether this process actually owns the session writer.
+     *
+     * <p>A lease whose owner matches the turn is only "running" when a live runtime of this process
+     * holds it. After an abrupt kill the same head state is a leftover lock, so the turn must stay
+     * actionable and report its remaining wait instead of disappearing as "running".
+     *
+     * @param locallyActive true when this backend process owns a live runtime for the session
+     */
+    public static List<TaskView> taskList(SessionLog log, boolean locallyActive) {
         var inbox = new SessionInbox(log).snapshot();
         var turns = SessionTurns.read(log);
         var projection = SessionProjection.read(log);
         var head = log.head();
-        boolean liveLease =
-                head.owner() != null && head.leaseUntil() > System.currentTimeMillis();
+        long now = System.currentTimeMillis();
+        boolean liveLease = head.owner() != null && head.leaseUntil() > now;
+        long leaseMillis = liveLease ? head.leaseUntil() - now : 0L;
         var commands = new LinkedHashMap<String, SessionInbox.Command>();
         for (var command : inbox.commands()) {
             if (command.execution()) commands.put(command.turnId(), command);
@@ -166,6 +228,8 @@ public final class DurableConversation implements AutoCloseable {
                     .orElse(null);
             var approvals = approvals(log, command.turnId());
             boolean started = turns.started().contains(command.id());
+            boolean ownerOfLease =
+                    liveLease && Objects.equals(head.owner(), turn == null ? null : turn.runId());
             String status;
             if (inbox.rejected().containsKey(command.id())) {
                 status = "rejected";
@@ -175,8 +239,7 @@ public final class DurableConversation implements AutoCloseable {
                 status = terminalStatus(turn.status());
             } else if (!approvals.isEmpty()) {
                 status = "suspended";
-            } else if (liveLease
-                    && Objects.equals(head.owner(), turn == null ? null : turn.runId())) {
+            } else if (ownerOfLease && locallyActive) {
                 status = "running";
             } else {
                 status = "interrupted";
@@ -186,6 +249,7 @@ public final class DurableConversation implements AutoCloseable {
             var uncertainCalls = uncertain
                     ? uncertainCalls(log, command.turnId(), projection.uncertainToolCalls())
                     : List.<UncertainCall>of();
+            boolean ownsLease = ownerOfLease && locallyActive;
             result.add(new TaskView(
                     command.id(),
                     command.turnId(),
@@ -193,9 +257,22 @@ public final class DurableConversation implements AutoCloseable {
                     title(turns.inputs().get(command.turnId())),
                     approvals,
                     uncertain,
-                    uncertainCalls));
+                    uncertainCalls,
+                    permission(turns.inputs().get(command.turnId())),
+                    ownsLease ? 0L : Math.max(0L, (leaseMillis + 999) / 1000)));
         }
         return List.copyOf(result);
+    }
+
+    /** Reads the permission mode recorded with the turn's input, if any. */
+    public static String permission(List<Msg> inputs) {
+        if (inputs == null) return "";
+        for (var input : inputs) {
+            if (input.getMetadata() == null) continue;
+            Object value = input.getMetadata().get(PERMISSION_METADATA);
+            if (value instanceof String permission && !permission.isBlank()) return permission;
+        }
+        return "";
     }
 
     public static boolean cancel(SessionLog log, String turnId) {
@@ -260,6 +337,8 @@ public final class DurableConversation implements AutoCloseable {
         }
         runtime.browsers.stop(runId);
         runtime.command.cancelRunning();
+        runtime.cancelApprovals();
+        runtime.cancelSubagents();
         runtime.session.interrupt();
     }
 
@@ -316,11 +395,47 @@ public final class DurableConversation implements AutoCloseable {
 
     @Override
     public void close() {
+        close(CLOSE_BUDGET);
+    }
+
+    /**
+     * Interrupts every live durable turn and waits for the terminal records to land.
+     *
+     * <p>Each {@link AgentSession} writes {@code turn/interrupted} and releases its session writer
+     * lease while settling. The budget must fit inside the desktop shutdown window so the next
+     * start resumes immediately instead of waiting out the two minute lease.
+     */
+    public void close(Duration budget) {
+        List<SessionRuntime> live;
         synchronized (runtimes) {
-            runtimes.values().forEach(SessionRuntime::close);
+            live = List.copyOf(runtimes.values());
             runtimes.clear();
             tasks.clear();
         }
+        long deadline = System.nanoTime() + Math.max(0L, budget == null ? 0L : budget.toNanos());
+        for (var runtime : live) {
+            // Unblock any tool call waiting on a user decision before interrupting the turn.
+            runtime.cancelApprovals();
+            runtime.cancelSubagents();
+            runtime.command.cancelRunning();
+        }
+        for (var runtime : live) {
+            long remaining = deadline - System.nanoTime();
+            runtime.close(remaining <= 0 ? Duration.ZERO : Duration.ofNanos(remaining));
+        }
+    }
+
+    /** Stops one running subagent of this conversation, cascading to its own child processes. */
+    public boolean stopSubagent(java.nio.file.Path workspace, String sessionId, String subagentId) {
+        var runtime = runtimes.get(workspace.resolve(sessionId).toString());
+        if (runtime == null) return false;
+        return runtime.cancelSubagent(subagentId);
+    }
+
+    /** Live subagents of one conversation, so the desktop can render and stop them. */
+    public List<Map<String, Object>> liveSubagents(java.nio.file.Path workspace, String sessionId) {
+        var runtime = runtimes.get(workspace.resolve(sessionId).toString());
+        return runtime == null ? List.of() : runtime.spawnedAgents();
     }
 
     private static SessionInbox.Command inboxCommand(SessionLog log, String commandId) {
@@ -429,6 +544,8 @@ public final class DurableConversation implements AutoCloseable {
         value.put("approvals", task.approvals());
         value.put("uncertain", task.uncertain());
         value.put("uncertainCalls", task.uncertainCalls());
+        value.put("permission", task.permission());
+        value.put("leaseSeconds", task.leaseSeconds());
         return value;
     }
 
@@ -494,12 +611,21 @@ public final class DurableConversation implements AutoCloseable {
         private final Map<String, String> runByTurn = new ConcurrentHashMap<>();
         private final AtomicReference<String> currentRun = new AtomicReference<>();
         private final AtomicBoolean closed = new AtomicBoolean();
+        private final String permission;
+        private volatile io.agentscope.harness.agent.tool.AgentSpawnTool spawn;
+        private final RuntimeContext requestContext;
+        private final io.agentscope.core.model.Model auxiliary;
+        private volatile WriteReview review;
+        private volatile ApprovedOperation liveApproval;
 
         private SessionRuntime(ConversationRuntime.Request request) throws Exception {
             workspace = request.workspace();
             fingerprint = request.configFingerprint();
             browsers = request.browsers();
             sessionId = request.context().getSessionId();
+            permission = request.permission();
+            requestContext = request.context();
+            auxiliary = request.auxiliary();
             checkpoints = new ProjectCheckpointStore(request.workspace(), request.project());
             reports = new TaskReportStore(request.workspace());
             var toolkit = new Toolkit();
@@ -541,7 +667,7 @@ public final class DurableConversation implements AutoCloseable {
                         }
                     });
             for (var tool : request.pluginTools()) {
-                toolkit.registerTool(tool.isReadOnly() ? tool : new ConfirmedTool(tool, projectTools));
+                toolkit.registerTool(tool.isReadOnly() ? tool : new ConfirmedTool(tool, projectTools, pluginGate()));
             }
             browserApprovals.registerBrowser(toolkit,request,reports,currentRun::get);
             toolkit.registerTool(projectTools);
@@ -574,24 +700,328 @@ public final class DurableConversation implements AutoCloseable {
                             if (active != null) listener.event(active, type, data);
                         }));
             }
+            if ("create".equals(permission)) {
+                toolkit.registerTool(new PluginInstaller(
+                        request.project(),
+                        request.pluginManager(),
+                        (operation, path, before, after, denied, action) -> action.get()));
+            }
             ConversationRuntime.registerArtifactTool(
                     toolkit, request, reports, currentRun::get);
+            var gate = confirmationGate(request);
             for (String name : CONFIRMED_TOOLS) {
                 var existing = toolkit.getTool(name);
-                if (existing != null) {
-                    toolkit.replaceAgentTool(new ConfirmedTool(existing, projectTools));
+                if (existing != null && !gate.autoApproved(name)) {
+                    toolkit.replaceAgentTool(new ConfirmedTool(existing, projectTools, gate));
                 }
+            }
+            var installer = toolkit.getTool("install_plugin");
+            if (installer != null) {
+                toolkit.replaceAgentTool(new ConfirmedTool(installer, projectTools, gate));
             }
             events = new ConversationEvents(
                     (runId, type, data) -> listener.event(runId, type, data),
                     reports,
                     currentRun::set);
             memory = new local.jharness.memory.ProjectMemory(request.workspace());
-            agent = ConversationRuntime.builder(request, toolkit, memory)
+            var spawnRef = new java.util.concurrent.atomic.AtomicReference<
+                    io.agentscope.harness.agent.tool.AgentSpawnTool>();
+            var gates = new ProjectSubagents.Gates(
+                    request.project(),
+                    request.workspace(),
+                    request.model(),
+                    permission,
+                    subagentWriteGate(),
+                    subagentCommandGate(),
+                    reports,
+                    this::runId,
+                    request.backgroundProcesses(),
+                    request.workspace().getFileName().toString(),
+                    spawnRef::set);
+            agent = ConversationRuntime.builder(request, toolkit, memory, gates)
                     .middleware(events)
                     .build();
+            spawn = spawnRef.get();
             session = agent.session(ConversationRuntime.withSubagentDefaults(request.context()));
+            if ("plan".equals(permission)) {
+                try {
+                    agent.enterPlanMode(request.context().getUserId(), sessionId);
+                } catch (RuntimeException ignored) {
+                    // Plan mode may already be active from restored session state.
+                }
+            }
             subscription = session.events().subscribe(this::route);
+        }
+
+        private String runId() {
+            String active = currentRun.get();
+            return active == null ? "durable" : active;
+        }
+
+        /**
+         * Interactive user approval for this session, reusing the parent's live approval channel.
+         *
+         * <p>{@link ConversationRuntime#approvalGate} writes the same durable approval record and
+         * emits the same {@code approval}/{@code approval-end} events the parent turn uses, so a
+         * subagent's request reaches the desktop and is answered through the existing
+         * {@code approve} RPC. Cancelling or closing the parent cancels the pending request.
+         */
+        private ApprovedOperation liveApproval() {
+            var gate = liveApproval;
+            if (gate != null) return gate;
+            synchronized (this) {
+                if (liveApproval == null) {
+                    try {
+                        liveApproval = browserApprovals.approvalGate(
+                                workspace, this::runId, () -> !closed.get() && currentRun.get() != null);
+                    } catch (java.io.IOException error) {
+                        liveApproval = (operation, path, before, after, denied, action) ->
+                                ToolResultBlock.error("无法持久化审批请求：" + error.getMessage());
+                    }
+                }
+                return liveApproval;
+            }
+        }
+
+        /**
+         * Write gate handed to {@code worker}: identical policy to this session's own writes.
+         *
+         * <p>{@code full} auto-approves project writes inside a checkpoint, {@code assist} reviews
+         * first and asks the user when the review is inconclusive, and {@code ask}/{@code durable}/
+         * {@code create} always ask. A denial never touches the project.
+         */
+        private ApprovedOperation subagentWriteGate() {
+            return new ApprovedOperation() {
+                @Override
+                public ToolResultBlock run(
+                        String operation, String path, String before, String after,
+                        String denied, java.util.function.Supplier<ToolResultBlock> action) {
+                    return write(operation, path, before, after, denied,
+                            List.of(new ProjectCheckpointStore.Target(
+                                    path, !"delete_file".equals(operation))),
+                            action);
+                }
+
+                @Override
+                public ToolResultBlock runBatch(
+                        String operation, String displayPath, String before, String after,
+                        String denied, List<ProjectCheckpointStore.Target> targets,
+                        java.util.function.Supplier<ToolResultBlock> action) {
+                    return write(operation, displayPath, before, after, denied, targets, action);
+                }
+            };
+        }
+
+        private ToolResultBlock write(
+                String operation,
+                String path,
+                String before,
+                String after,
+                String denied,
+                List<ProjectCheckpointStore.Target> targets,
+                java.util.function.Supplier<ToolResultBlock> action) {
+            if (closed.get()) return ToolResultBlock.error(denied);
+            if ("plan".equals(permission)) return ToolResultBlock.error("规划模式下的子代理不能修改项目文件。");
+            java.util.function.Supplier<ToolResultBlock> checkpointed =
+                    () -> checkpoints.runBatch(sessionId, runId(), operation, targets, action);
+            if ("full".equals(permission)) return checkpointed.get();
+            var reviewer = writeReview();
+            if (reviewer != null) {
+                String active = runId();
+                listener.event(active, "review", Map.of("path", path, "decision", "PENDING"));
+                var decision = reviewer.assess(operation, path, before, after);
+                if (closed.get()) return ToolResultBlock.error(denied);
+                listener.event(active, "review",
+                        Map.of("path", path, "decision", decision.name()));
+                if (decision == WriteReview.Decision.APPROVE) return checkpointed.get();
+                if (decision == WriteReview.Decision.DENY)
+                    return ToolResultBlock.error("自动审查阻止了这次文件修改。");
+            }
+            return liveApproval().run(operation, path, before, after, denied, checkpointed);
+        }
+
+        /** Command gate handed to {@code verifier}/{@code worker}: always a user decision. */
+        private ApprovedOperation subagentCommandGate() {
+            return (operation, path, before, after, denied, action) -> {
+                if (closed.get()) return ToolResultBlock.error(denied);
+                if ("plan".equals(permission))
+                    return ToolResultBlock.error("规划模式下的子代理不能执行命令。");
+                return liveApproval().run(operation, path, before, after, denied, action);
+            };
+        }
+
+        /** Lazily built so the task summary is read after the session log is available. */
+        private WriteReview writeReview() {
+            if (!"assist".equals(permission)) return null;
+            var existing = review;
+            if (existing != null) return existing;
+            synchronized (this) {
+                if (review == null) review = new WriteReview(auxiliary, taskSummary());
+                return review;
+            }
+        }
+
+        private void cancelSubagents() {
+            if (spawn == null) return;
+            events.cancelAllSubagents(runId());
+            spawn.cancelAllSubagents();
+        }
+
+        private void closeSubagents() {
+            if (spawn != null) spawn.close();
+        }
+
+        private boolean cancelSubagent(String subagentId) {
+            if (spawn == null) return false;
+            var stopped = spawn.cancelSubagent(subagentId);
+            if (stopped == null) return false;
+            events.cancelSubagent(runId(), stopped.sourcePath());
+            return true;
+        }
+
+        /** Cancels approvals a subagent (or this turn) is still waiting on. */
+        private void cancelApprovals() {
+            var ids = new java.util.LinkedHashSet<>(runByTurn.values());
+            var active = currentRun.get();
+            if (active != null) ids.add(active);
+            for (String id : ids) browserApprovals.cancelRunApprovals(id);
+        }
+
+        private List<Map<String, Object>> spawnedAgents() {
+            if (spawn == null) return List.of();
+            var result = new ArrayList<Map<String, Object>>();
+            for (var active : spawn.activeSubagents()) {
+                result.add(Map.of(
+                        "id", active.sourcePath(),
+                        "childId", active.childSessionId(),
+                        "role", active.agentId(),
+                        "label", active.label() == null ? "" : active.label(),
+                        "runId", runId()));
+            }
+            return List.copyOf(result);
+        }
+
+        /**
+         * Builds the approval policy for a resumed turn from its original permission mode.
+         *
+         * <p>Resuming must not drift into a different mode: an {@code assist} turn still routes
+         * writes through automatic review, a {@code full} turn still auto-approves project writes
+         * while keeping commands gated, and a {@code plan} turn can no longer mutate anything.
+         */
+        private ConfirmationGate confirmationGate(ConversationRuntime.Request request) {
+            return new ConfirmationGate() {
+                @Override
+                public boolean autoApproved(String name) {
+                    return "full".equals(permission) && WRITE_TOOLS.contains(name);
+                }
+
+                @Override
+                public Mono<PermissionDecision> decide(String name, Map<String, Object> input) {
+                    if ("plan".equals(permission)
+                            && (WRITE_TOOLS.contains(name) || "run_command".equals(name)
+                                    || "start_background_command".equals(name)
+                                    || name.startsWith("automation_"))) {
+                        return Mono.just(PermissionDecision.deny("规划模式下只允许只读探索。"));
+                    }
+                    var reviewer = writeReview();
+                    if (reviewer != null && WRITE_TOOLS.contains(name)) {
+                        var decision = reviewer.assess(
+                                name,
+                                input.get("path") instanceof String path ? path : displayPath(name, input),
+                                input.get("old_text") instanceof String before ? before : "",
+                                text(input, "new_text") + text(input, "content") + text(input, "patch"));
+                        return Mono.just(switch (decision) {
+                            case APPROVE -> PermissionDecision.allow("自动审查已批准这次文件修改。");
+                            case DENY -> PermissionDecision.deny("自动审查阻止了这次文件修改。");
+                            case ASK -> PermissionDecision.ask("自动审查建议你确认这次文件修改。");
+                        });
+                    }
+                    return standardDecision(name, input);
+                }
+            };
+        }
+
+        /**
+         * Original user request of the turn being resumed, used as the review intent.
+         *
+         * <p>Read lazily: the gate is built before {@code session} exists, so consulting
+         * {@code session.log()} there would throw and silently downgrade the review to an empty
+         * task. Opening the log directly keeps the intent available at any construction stage.
+         */
+        private String taskSummary() {
+            try {
+                SessionLog log;
+                try {
+                    log = session == null
+                            ? ConversationRuntime.openSession(workspace, requestContext)
+                            : session.log();
+                } catch (RuntimeException missing) {
+                    log = ConversationRuntime.openSession(workspace, requestContext);
+                }
+                var turns = SessionTurns.read(log);
+                var latest = turns.latest();
+                if (latest == null) return "";
+                return title(turns.inputs().get(latest.turnId()));
+            } catch (Exception error) {
+                return "";
+            }
+        }
+
+        private ConfirmationGate pluginGate() {
+            return this::standardDecisionForPlugin;
+        }
+
+        private Mono<PermissionDecision> standardDecisionForPlugin(String name, Map<String, Object> input) {
+            if ("plan".equals(permission)) {
+                return Mono.just(PermissionDecision.deny("规划模式下不允许运行外部插件工具。"));
+            }
+            return Mono.just(PermissionDecision.ask("批准拟运行的外部插件工具"));
+        }
+
+        private Mono<PermissionDecision> standardDecision(String name, Map<String, Object> input) {
+            if (!CONFIRMED_TOOLS.contains(name)) {
+                return Mono.just(PermissionDecision.ask("批准拟运行的外部插件工具"));
+            }
+            if ("web_fetch".equals(name)) {
+                try {
+                    SafeWebFetch.DEFAULT.validate(input.get("url") instanceof String url ? url : null);
+                } catch (java.io.IOException | IllegalArgumentException error) {
+                    return Mono.just(PermissionDecision.deny("无法读取网页：" + error.getMessage()));
+                }
+            }
+            String prompt = (name.equals("run_command") || name.equals("start_background_command"))
+                    ? "批准拟运行的项目命令"
+                    : name.startsWith("web_")
+                            ? "批准拟发起的网络请求"
+                            : name.startsWith("automation_")
+                                    ? "批准拟议的自动任务变更"
+                                    : "批准拟议的项目文件更改";
+            return Mono.just(PermissionDecision.ask(prompt));
+        }
+
+        @Override
+        public void close() {
+            close(Duration.ZERO);
+        }
+
+        private void close(Duration budget) {
+            if (!closed.compareAndSet(false, true)) return;
+            cancelSubagents();
+            cancelApprovals();
+            command.cancelRunning();
+            try {
+                session.close(budget);
+            } catch (RuntimeException ignored) {
+                // The run was already terminal; resource cleanup below still applies.
+            }
+            try {
+                command.close();
+            } finally {
+                subscription.dispose();
+                closeSubagents();
+                agent.close();
+                memory.close();
+            }
         }
 
         private void route(AgentEvent event) {
@@ -611,29 +1041,63 @@ public final class DurableConversation implements AutoCloseable {
             runByTurn.put(task.turnId(), runId);
             currentRun.compareAndSet(null, runId);
         }
+    }
 
-        @Override
-        public void close() {
-            if (!closed.compareAndSet(false, true)) return;
-            closeResources();
+    /**
+     * Decides whether one tool call may run, matching the interactive permission modes.
+     *
+     * <p>Resumed turns reuse the parent policy instead of a fixed "always ask" rule, so a resumed
+     * {@code full} turn keeps auto-approving project writes and a resumed {@code assist} turn keeps
+     * routing writes through the auxiliary review model.
+     */
+    private interface ConfirmationGate {
+        /** True when the mode lets the call run without a confirmation round-trip. */
+        default boolean autoApproved(String name) {
+            return false;
         }
 
-        private void closeResources() {
-            command.close();
-            subscription.dispose();
-            session.close();
-            agent.close();
-            memory.close();
+        Mono<PermissionDecision> decide(String name, Map<String, Object> input);
+    }
+
+    private static String displayPath(String name, Map<String, Object> input) {
+        for (String key : List.of("path", "source_path", "target_path")) {
+            Object value = input.get(key);
+            if (value instanceof String text && !text.isBlank()) return text;
         }
+        return name;
+    }
+
+    private static String text(Map<String, Object> input, String key) {
+        return input.get(key) instanceof String value ? value : "";
     }
 
     private static final class ConfirmedTool extends ToolBase {
         private final AgentTool delegate;
 
         private final ProjectTools projectTools;
+
+        private final ConfirmationGate gate;
         private static final String EDIT_VERSION = "jharness.editVersion";
 
         ConfirmedTool(AgentTool delegate, ProjectTools projectTools) {
+            this(delegate, projectTools, new ConfirmationGate() {
+                @Override
+                public Mono<PermissionDecision> decide(String name, Map<String, Object> input) {
+                    String prompt = (name.equals("run_command")
+                                    || name.equals("start_background_command"))
+                            ? "批准拟运行的项目命令"
+                            : name.startsWith("web_")
+                                    ? "批准拟发起的网络请求"
+                                    : name.startsWith("automation_")
+                                            ? "批准拟议的自动任务变更"
+                                            : "批准拟议的项目文件更改";
+                    return Mono.just(PermissionDecision.ask(prompt));
+                }
+            });
+        }
+
+        ConfirmedTool(
+                AgentTool delegate, ProjectTools projectTools, ConfirmationGate gate) {
             super(ToolBase.builder()
                     .name(delegate.getName())
                     .description(delegate.getDescription())
@@ -641,30 +1105,13 @@ public final class DurableConversation implements AutoCloseable {
                     .concurrencySafe(false));
             this.delegate = delegate;
             this.projectTools = projectTools;
+            this.gate = gate;
         }
 
         @Override
         public Mono<PermissionDecision> checkPermissions(
                 Map<String, Object> input, PermissionContextState context) {
-            String name = delegate.getName();
-            if (!CONFIRMED_TOOLS.contains(name)) {
-                return Mono.just(PermissionDecision.ask("批准拟运行的外部插件工具"));
-            }
-            if ("web_fetch".equals(name)) {
-                try {
-                    SafeWebFetch.DEFAULT.validate(input.get("url") instanceof String url ? url : null);
-                } catch (java.io.IOException | IllegalArgumentException error) {
-                    return Mono.just(PermissionDecision.deny("无法读取网页：" + error.getMessage()));
-                }
-            }
-            String prompt = (name.equals("run_command") || name.equals("start_background_command"))
-                    ? "批准拟运行的项目命令"
-                    : name.startsWith("web_")
-                            ? "批准拟发起的网络请求"
-                            : name.startsWith("automation_")
-                                    ? "批准拟议的自动任务变更"
-                                    : "批准拟议的项目文件更改";
-            return Mono.just(PermissionDecision.ask(prompt));
+            return gate.decide(delegate.getName(), input);
         }
 
         @Override

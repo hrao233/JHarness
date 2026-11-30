@@ -266,6 +266,24 @@ h1{margin:0;font-weight:650;letter-spacing:-.045em;font-size:30px}
 .browser-bar .spin { animation:browser-spin .9s linear infinite }
 .browser-step { display:grid; gap:3px; font-size:13px; overflow-wrap:anywhere }
 .browser-step small { color:var(--muted) }
+.subagent-card { display:grid; gap:5px; border:1px solid #dfe6e1; border-radius:12px; background:#f8fbf9; padding:8px 11px; font-size:13px }
+.subagent-card.subagent-error { border-color:#ecdbd5; background:#fcf3f0 }
+.subagent-card.subagent-cancelled { border-color:#e4e2dd; background:#f8f8f6 }
+.subagent-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+.subagent-role { font-weight:600; color:#20303a }
+.subagent-status { border-radius:999px; padding:1px 8px; font-size:12px; background:#e8efe9; color:#356149 }
+.subagent-status.running { background:#e4eefb; color:#2b5787 }
+.subagent-elapsed { color:var(--muted) }
+.subagent-stop { margin-left:auto; padding:2px 9px; font-size:12px }
+.subagent-task { margin:0; color:#39454f; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.subagent-current { color:var(--muted); font-size:12px }
+.subagent-toggle { justify-self:start; padding:0; font-size:12px; color:#356149; text-decoration:underline }
+.subagent-result { margin:0; max-height:min(30vh,260px); overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere;
+  background:#fff; border:1px solid #e3e8e4; border-radius:8px; padding:7px }
+.interrupted-note { margin:0 0 6px; padding:6px 9px; border-radius:8px; background:#fdf4e6; border:1px solid #eddfc7;
+  color:#8a5a1d; font-size:12.5px }
+.recoverable-task-lease { margin:6px 0 0; padding:6px 9px; border-radius:8px; background:#f4f6f8;
+  border:1px solid #e0e5ea; color:#41505d; font-size:12.5px }
 .browser-shortcut { position:relative }
 .browser-shortcut.active::after { content:''; position:absolute; right:2px; top:2px; width:7px; height:7px; background:#149766; border-radius:50% }
 .nav-dialog{width:min(550px,calc(100vw - 30px));max-height:85vh}

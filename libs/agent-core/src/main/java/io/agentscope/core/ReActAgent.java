@@ -1036,8 +1036,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
     @Override
     protected List<Msg> inputsForCall(Object scope, List<Msg> inputs) {
-        if (scope instanceof CallExecution ce && SessionExecution.from(ce.rc) != null)
+        // A continuation carries no input of its own, so it replays the frozen inbox messages.
+        // A submit or respond already carries them: reusing the caller's list keeps middleware
+        // rewrites (such as @path expansion) instead of silently reverting to the raw input.
+        if (scope instanceof CallExecution ce
+                && SessionExecution.from(ce.rc) != null
+                && (inputs == null || inputs.isEmpty())) {
             inputs = SessionExecution.from(ce.rc).inputs();
+        }
         if (!(scope instanceof CallExecution ce)
                 || SessionRecorder.from(ce.rc) == null
                 || inputs == null) return inputs;

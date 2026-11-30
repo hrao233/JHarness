@@ -232,6 +232,40 @@ public class AgentSpawnTool {
     private volatile SubagentGatewayBridge gatewayBridge;
     private volatile RemoteSubagentTransport remoteTransport = new AgentProtocolTransport();
 
+    /** Optional project-wide ceiling on concurrently executing subagents; null means unlimited. */
+    private volatile java.util.concurrent.Semaphore concurrencyLimiter;
+
+    /** Maximum seconds a spawn waits for a free slot before reporting the limit to the model. */
+    private static final long CONCURRENCY_WAIT_SECONDS = 2;
+
+    /**
+     * One live subagent invocation that the embedding application can stop individually.
+     *
+     * @param childSessionId the child session identity; also the last segment of its event source
+     * @param agentId the subagent role
+     * @param label optional human-readable label supplied at spawn time
+     * @param sourcePath the parent-visible event source path for this invocation
+     * @param cancel stops the child reasoning loop and settles the waiting tool call
+     */
+    public record ActiveSubagent(
+            String childSessionId,
+            String agentId,
+            String label,
+            String sourcePath,
+            Runnable cancel) {}
+
+    private final ConcurrentHashMap<String, ActiveSubagent> activeSubagents =
+            new ConcurrentHashMap<>();
+
+    /**
+     * Optional hook invoked when a child agent is cancelled or closed.
+     *
+     * <p>A cancelled child keeps running whatever blocking work it already started — a project
+     * command, for example. The embedding application owns those resources, so it needs this
+     * callback to terminate them immediately instead of waiting for a timeout.
+     */
+    private volatile java.util.function.Consumer<Agent> subagentCleanup;
+
     private record SpawnedAgent(
             String key, String agentId, String sessionId, String label, Agent agent, int depth) {}
 
@@ -293,6 +327,95 @@ public class AgentSpawnTool {
     /** Test-only hook to inject a fake {@link RemoteSubagentTransport} for remote streaming/HITL tests. */
     void setRemoteTransport(RemoteSubagentTransport remoteTransport) {
         this.remoteTransport = Objects.requireNonNull(remoteTransport, "remoteTransport");
+    }
+
+    /**
+     * Caps how many subagents may execute at once under this tool instance.
+     *
+     * <p>Multiple {@code agent_spawn} calls in one model turn run in parallel by default. A cap
+     * keeps an over-eager plan from starting an unbounded number of child model calls at the same
+     * time; excess spawns wait briefly and then receive a clear limit message instead of piling up.
+     *
+     * @param maxConcurrent positive ceiling, or {@code 0} or less to remove the cap
+     */
+    public AgentSpawnTool setMaxConcurrentAgents(int maxConcurrent) {
+        concurrencyLimiter =
+                maxConcurrent > 0
+                        ? new java.util.concurrent.Semaphore(maxConcurrent, true)
+                        : null;
+        return this;
+    }
+
+    /** Live invocations that can still be stopped individually. */
+    public java.util.List<ActiveSubagent> activeSubagents() {
+        return java.util.List.copyOf(activeSubagents.values());
+    }
+
+    /**
+     * Registers the callback that releases resources owned by a cancelled or closed child agent.
+     *
+     * @param cleanup receives the child agent instance; {@code null} clears the hook
+     */
+    public AgentSpawnTool setSubagentCleanup(java.util.function.Consumer<Agent> cleanup) {
+        this.subagentCleanup = cleanup;
+        return this;
+    }
+
+    private void cleanupSubagent(Agent agent) {
+        var hook = subagentCleanup;
+        if (hook == null || agent == null) return;
+        try {
+            hook.accept(agent);
+        } catch (RuntimeException ignored) {
+            // Releasing a cancelled child must never fail the parent call.
+        }
+    }
+
+    /**
+     * Stops one running subagent invocation.
+     *
+     * @param id a child session id or the full {@code parent/role/session} event source path
+     * @return the stopped invocation, or {@code null} when nothing live matched
+     */
+    public ActiveSubagent cancelSubagent(String id) {
+        if (id == null || id.isBlank()) return null;
+        String key = id.contains("/") ? id.substring(id.lastIndexOf('/') + 1) : id;
+        ActiveSubagent active = activeSubagents.get(key);
+        if (active == null) return null;
+        active.cancel().run();
+        return active;
+    }
+
+    /** Stops every live subagent; used for cascade cancellation on parent stop or shutdown. */
+    public void cancelAllSubagents() {
+        for (var active : java.util.List.copyOf(activeSubagents.values())) {
+            try {
+                active.cancel().run();
+            } catch (RuntimeException ignored) {
+                // A failing child is already terminal for our purposes.
+            }
+        }
+    }
+
+    /**
+     * Cancels every live subagent and closes the child agents created by this tool.
+     *
+     * <p>Child agents own session journals and worker pools. Leaving them open after the parent run
+     * ends keeps file handles and background threads alive for a process that may run for days.
+     */
+    public void close() {
+        cancelAllSubagents();
+        for (var spawned : agentsByKey.values()) {
+            cleanupSubagent(spawned.agent());
+            try {
+                if (spawned.agent() instanceof AutoCloseable closeable) closeable.close();
+            } catch (Exception ignored) {
+                // Closing a child must never fail the parent's cleanup.
+            }
+        }
+        agentsByKey.clear();
+        labelToKey.clear();
+        activeSubagents.clear();
     }
 
     @Tool(
@@ -952,6 +1075,32 @@ public class AgentSpawnTool {
             String agentId,
             boolean forceSync) {
 
+        return withConcurrencyLimit(
+                doExecWithTimeoutPromotion(
+                        agent,
+                        sessionId,
+                        userId,
+                        task,
+                        spawned,
+                        runtimeContext,
+                        header,
+                        timeoutMs,
+                        agentId,
+                        forceSync));
+    }
+
+    private Mono<ToolResultBlock> doExecWithTimeoutPromotion(
+            Agent agent,
+            String sessionId,
+            String userId,
+            String task,
+            SpawnedAgent spawned,
+            RuntimeContext runtimeContext,
+            String header,
+            long timeoutMs,
+            String agentId,
+            boolean forceSync) {
+
         return Mono.deferContextual(
                 parentCtx ->
                         Mono.<ToolResultBlock>create(
@@ -1035,7 +1184,61 @@ public class AgentSpawnTool {
                                     // fires because the inner is subscribed independently of the
                                     // parent Mono.create sink.
                                     sink.onCancel(innerSub);
+
+                                    // Register the invocation so the embedding application can
+                                    // stop exactly this subagent from its own control plane.
+                                    String sourcePath = buildSourcePath(spawned, runtimeContext);
+                                    activeSubagents.put(
+                                            sessionId,
+                                            new ActiveSubagent(
+                                                    sessionId,
+                                                    agentId,
+                                                    spawned.label(),
+                                                    sourcePath,
+                                                    () -> {
+                                                        // Kill the child's own running work first so
+                                                        // a blocked command cannot outlive the stop.
+                                                        cleanupSubagent(agent);
+                                                        interruptAgent(agent, runtimeContext);
+                                                        innerSub.dispose();
+                                                        sink.success(
+                                                                ToolResultBlock.error(
+                                                                        header
+                                                                                + "\nstatus:"
+                                                                                + " cancelled\nThe"
+                                                                                + " user stopped"
+                                                                                + " this"
+                                                                                + " subagent."));
+                                                    }));
+                                    // Release the registry entry once the awaiting tool call
+                                    // settles, whatever the outcome.
+                                    bridge.whenComplete(
+                                            (msg, err) -> activeSubagents.remove(sessionId));
                                 }));
+    }
+
+    /**
+     * Applies the optional project-wide concurrency ceiling around one subagent execution.
+     *
+     * <p>Parallel {@code agent_spawn} calls are the supported way to fan out work. This ceiling
+     * only prevents an unbounded fan-out: the caller waits briefly for a free slot, then receives a
+     * limit message the model can act on instead of silently queueing child model calls.
+     */
+    private Mono<ToolResultBlock> withConcurrencyLimit(Mono<ToolResultBlock> work) {
+        var limiter = concurrencyLimiter;
+        if (limiter == null) return work;
+        return Mono.fromCallable(() -> limiter.tryAcquire(CONCURRENCY_WAIT_SECONDS, TimeUnit.SECONDS))
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                .flatMap(
+                        accepted ->
+                                accepted
+                                        ? work.doFinally(signal -> limiter.release())
+                                        : Mono.just(
+                                                ToolResultBlock.error(
+                                                        "status: limit\nToo many subagents are"
+                                                            + " already running at once. Wait for"
+                                                            + " one to finish before spawning"
+                                                            + " another.")));
     }
 
     /**

@@ -957,6 +957,12 @@ function register() {
   });
   ipcMain.handle('jh:cancel-task', (_, projectId, sessionId, turnId) =>
     call('cancelTask', { ...context(projectId, sessionId), turnId }));
+  ipcMain.handle('jh:stop-subagent', (_, projectId, sessionId, runId, subagentId) => {
+    if (typeof subagentId !== 'string' || !subagentId.trim() || subagentId.length > 400) {
+      throw new Error('子代理标识无效。');
+    }
+    return call('stopSubagent', { ...context(projectId, sessionId), runId: runId || '', subagentId });
+  });
   ipcMain.handle('jh:stop', (_, runId) => call('stop', { runId }));
   ipcMain.handle('jh:approve', (_, runId, approvalId, allow) =>
     call('approve', { runId, approvalId, allow: allow === true }));
@@ -1406,7 +1412,10 @@ app.on('before-quit', event => {
   browserPanes.close();
   const child = backend;
   for (const runId of activeRuns) call('stop', { runId }).catch(() => {});
+  // Closing stdin asks the backend to finish: it interrupts live turns, writes their terminal
+  // records and releases the session writer lease. The window is wide enough for a streaming
+  // reply to settle so a normal window close never leaves a two minute lease behind.
   child.stdin.end();
-  const timer = setTimeout(() => { child.kill(); app.quit(); }, 1800);
+  const timer = setTimeout(() => { child.kill(); app.quit(); }, 5000);
   child.once('exit', () => { clearTimeout(timer); app.quit(); });
 });

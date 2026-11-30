@@ -413,7 +413,7 @@ export function InterruptedApprovals({ projectId, api, errorText }) {
   </details>;
 }
 
-export function TaskRecovery({ task, blocked, canceling, resume, cancel }) {
+export function TaskRecovery({ task, blocked, canceling, resume, cancel, refresh }) {
   const [answers, setAnswers] = useState({});
   const [outcomes, setOutcomes] = useState({});
   const { approvals = [], uncertain } = task;
@@ -422,9 +422,26 @@ export function TaskRecovery({ task, blocked, canceling, resume, cancel }) {
   const approvalsReady = approvals.every(item => typeof answers[item.id] === 'boolean');
   const outcomesReady = !uncertain || (uncertainCalls.length > 0
     && uncertainCalls.every(item => ['success', 'error'].includes(outcomes[item.id])));
-  const canResume = approvalsReady && outcomesReady;
+  const lease = Math.max(0, Number(task.leaseSeconds) || 0);
+  const [remaining, setRemaining] = useState(lease);
+
+  useEffect(() => { setRemaining(lease); }, [lease, task.turnId]);
+  useEffect(() => {
+    if (remaining <= 0) return undefined;
+    const timer = setTimeout(() => setRemaining(value => Math.max(0, value - 1)), 1000);
+    return () => clearTimeout(timer);
+  }, [remaining]);
+  useEffect(() => {
+    if (!refresh || lease <= 0) return undefined;
+    const timer = setInterval(() => { refresh(); }, 5000);
+    return () => clearInterval(timer);
+  }, [refresh, lease]);
+
+  const locked = remaining > 0;
+  const canResume = !locked && approvalsReady && outcomesReady;
   const title = uncertain ? '任务执行结果待核对'
-    : needsApproval ? '任务等待审批' : task.status === 'interrupted' ? '任务已中断' : '任务等待继续';
+    : locked ? '任务等待会话锁释放'
+      : needsApproval ? '任务等待审批' : task.status === 'interrupted' ? '任务已中断' : '任务等待继续';
 
   function choose(id, allow) {
     setAnswers(previous => ({ ...previous, [id]: allow }));
@@ -432,6 +449,11 @@ export function TaskRecovery({ task, blocked, canceling, resume, cancel }) {
 
   return <section className="recoverable-task" aria-label={title}>
     <div className="approval-title"><History size={18}/><strong>{title}</strong></div>
+    {locked && <p className="recoverable-task-lease" role="status">
+      检测到上次异常退出残留的会话锁，约 {remaining} 秒后可继续。正在等待锁自动释放…
+    </p>}
+    {!locked && task.status === 'interrupted' && !uncertain && !needsApproval &&
+      <p className="muted">上次生成在关闭窗口时中断，已生成的内容仍在上方。可以直接继续这个任务。</p>}
     {uncertain && <div className="uncertain-calls">
       <p className="muted">请先在项目中核对这些工具操作的结果，再选择实际状态。</p>
       {uncertainCalls.map(item => <div className="uncertain-call" key={item.id}>

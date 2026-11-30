@@ -87,6 +87,8 @@ contextBridge.exposeInMainWorld('jharness', {
   reconcileTask: (project, session, turnId, run, answers, outcomes, options) =>
     ipcRenderer.invoke('jh:reconcile-task', project, session, turnId, run, answers, outcomes, options),
   cancelTask: (project, session, turnId) => ipcRenderer.invoke('jh:cancel-task', project, session, turnId),
+  stopSubagent: (project, session, run, subagentId) =>
+    ipcRenderer.invoke('jh:stop-subagent', project, session, run, subagentId),
   approve: (run, id, allow) => ipcRenderer.invoke('jh:approve', run, id, allow),
   listInterruptedApprovals: project => ipcRenderer.invoke('jh:list-interrupted-approvals', project),
   dismissInterruptedApproval: (project, id) => ipcRenderer.invoke('jh:dismiss-interrupted-approval', project, id),

@@ -69,6 +69,9 @@ public final class AgentSession implements AutoCloseable {
 
     public record InputReceipt(String inputId, String turnId) {}
 
+    /** Default upper bound for waiting on a settling run when no caller window is supplied. */
+    public static final Duration DEFAULT_CLOSE_BUDGET = Duration.ofSeconds(10);
+
     private final HarnessAgent agent;
     private final RuntimeContext context;
     private final SessionKey key;
@@ -511,6 +514,18 @@ public final class AgentSession implements AutoCloseable {
 
     @Override
     public void close() {
+        close(DEFAULT_CLOSE_BUDGET);
+    }
+
+    /**
+     * Interrupts the live run and waits up to {@code budget} for it to settle.
+     *
+     * <p>A settling run writes its terminal {@code turn/interrupted} record and releases the
+     * session writer lease inside the {@link io.agentscope.core.session.SessionRecorder}. Callers
+     * that own a shutdown window must pass a budget that fits inside it, otherwise the lease can
+     * outlive the process and block the next start for the remaining lease duration.
+     */
+    public void close(Duration budget) {
         AgentRun<AgentEvent> run;
         synchronized (this) {
             if (closed) return;
@@ -520,10 +535,15 @@ public final class AgentSession implements AutoCloseable {
         }
         if (run != null) {
             run.interrupt();
-            try {
-                run.termination().block(Duration.ofSeconds(10));
-            } catch (RuntimeException timeout) {
+            Duration wait = budget == null ? DEFAULT_CLOSE_BUDGET : budget;
+            if (wait.isZero() || wait.isNegative()) {
                 run.cancel();
+            } else {
+                try {
+                    run.termination().block(wait);
+                } catch (RuntimeException timeout) {
+                    run.cancel();
+                }
             }
         }
         events.tryEmitComplete();

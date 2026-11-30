@@ -81,7 +81,7 @@ function createBrowserPanes(window, register, notify) {
     p.parking = new BrowserWindow({
       title: 'JHarness · 内置浏览器', show: false, width: 1020, height: 740,
       minWidth: 360, minHeight: 240, useContentSize: true, autoHideMenuBar: true, backgroundColor: '#f6f7fa',
-      webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
+      webPreferences: { preload: path.join(__dirname, 'browser-preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
     });
     p.parking.setMenu(null);
     p.parking.on('page-title-updated', event => event.preventDefault());

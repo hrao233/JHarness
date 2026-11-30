@@ -1,11 +1,19 @@
 package local.jharness;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpServer;
 import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.io.PrintStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -13,12 +21,74 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class BackendUtilitiesTest {
     @TempDir Path tempDir;
+
+    @Test
+    void malformedStdioLinesLeaveThePipeOpenForPing() throws Exception {
+        var json = new ObjectMapper();
+        var replies = new LinkedBlockingQueue<String>();
+        var protocol = new PrintStream(OutputStream.nullOutputStream()) {
+            @Override public void println(String line) { replies.add(line); }
+        };
+        var backend = new Backend(protocol, tempDir);
+        var executor = Executors.newSingleThreadExecutor();
+        try (var input = new PipedInputStream()) {
+            var pipe = new PipedOutputStream(input);
+            var loop = executor.submit(() -> { backend.run(input); return null; });
+            try (pipe) {
+                pipe.write("""
+                        {broken
+
+                        []
+                        null
+                        {"params":{"id":"nested"}, "bad":}
+                        {"id":"invalid","params":}
+                        {"id":"trailing","method":"ping"} true
+                        {"id":"next","method":"ping"}
+                        """.getBytes(StandardCharsets.UTF_8));
+                pipe.flush();
+                for (String id : List.of("invalid", "trailing", "next")) {
+                    String line = replies.poll(5, TimeUnit.SECONDS);
+                    assertNotNull(line, id);
+                    var reply = json.readTree(line);
+                    assertEquals(id, reply.path("id").asText());
+                    if ("next".equals(id)) assertEquals("0.1.0", reply.at("/result/version").asText());
+                    else assertFalse(reply.path("error").asText().isBlank());
+                }
+                assertFalse(loop.isDone());
+            }
+            loop.get(5, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void workerErrorReturnsAnErrorForTheSameRequest() throws Exception {
+        var out = new ByteArrayOutputStream();
+        var backend = new Backend(new PrintStream(out, true, StandardCharsets.UTF_8), tempDir);
+        var request = new ObjectNode(JsonNodeFactory.instance) {
+            @Override public JsonNode path(String field) {
+                if ("method".equals(field)) throw new AssertionError("worker fixture");
+                return super.path(field);
+            }
+        };
+        try {
+            backend.handle(request.put("id", "worker"));
+            var reply = new ObjectMapper().readTree(out.toByteArray());
+            assertEquals("worker", reply.path("id").asText());
+            assertFalse(reply.path("error").asText().isBlank());
+        } finally {
+            backend.closeResources();
+        }
+    }
 
     @Test
     void cleansWrappedCommitMessageAndPreservesBullets() {

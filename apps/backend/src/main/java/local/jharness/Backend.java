@@ -1,6 +1,9 @@
 package local.jharness;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.agent.RuntimeContext;
@@ -20,6 +23,8 @@ import io.agentscope.core.model.ModelRegistry;
 import io.agentscope.core.session.SessionViews;
 import io.agentscope.core.session.SessionRecovery;
 import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.net.URI;
@@ -109,27 +114,42 @@ public final class Backend {
         System.setOut(System.err);
         var backend = new Backend(protocol, Path.of(args[0]).toAbsolutePath().normalize());
         Files.createDirectories(backend.dataDirectory);
-        backend.run();
+        backend.run(System.in);
     }
 
-    private void run() throws Exception {
+    void run(InputStream input) throws IOException {
         var workers = Executors.newFixedThreadPool(4);
         var stops = Executors.newSingleThreadExecutor();
         var commitWorkers = new ThreadPoolExecutor(0, 4, 30, TimeUnit.SECONDS, new SynchronousQueue<>());
-        try (var reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+        var requests = json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+        try (var reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                var request = json.readTree(line);
-                if (request.path("method").asText().equals("stop")) {
-                    stops.submit(() -> handle(request));
-                } else if (request.path("method").asText().equals("generateCommitMessage")) {
-                    try {
-                        commitWorkers.execute(() -> handle(request));
-                    } catch (RejectedExecutionException busy) {
-                        send(Map.of("id", request.path("id").asText(), "error", "正在生成其他提交说明，请稍后重试。"));
+                if (line.isBlank()) continue;
+                JsonNode request;
+                try {
+                    request = requests.readTree(line);
+                } catch (JsonProcessingException invalid) {
+                    System.err.println("stdio: invalid JSON request");
+                    String id = recoverRequestId(line);
+                    if (id != null) send(Map.of("id", id, "error", "请求 JSON 格式无效。"));
+                    continue;
+                }
+                if (!request.isObject()) {
+                    System.err.println("stdio: expected a request object");
+                    continue;
+                }
+                try {
+                    switch (request.path("method").asText()) {
+                        case "stop" -> stops.execute(() -> handle(request));
+                        case "generateCommitMessage" -> commitWorkers.execute(() -> handle(request));
+                        default -> workers.execute(() -> handle(request));
                     }
-                } else {
-                    workers.submit(() -> handle(request));
+                } catch (Throwable error) {
+                    System.err.println("stdio: request dispatch failed (" + error.getClass().getSimpleName() + ")");
+                    if (error instanceof Error) error.printStackTrace(System.err);
+                    if (request.hasNonNull("id")) send(Map.of("id", request.path("id").asText(), "error",
+                            error instanceof RejectedExecutionException ? "后端正忙，请稍后重试。" : describe(error)));
                 }
             }
         } finally {
@@ -138,6 +158,23 @@ public final class Backend {
             workers.shutdownNow();
             commitWorkers.shutdownNow();
         }
+    }
+
+    // Only trust a complete top-level id token before the syntax error.
+    private String recoverRequestId(String line) {
+        try (var parser = json.createParser(line)) {
+            if (parser.nextToken() != JsonToken.START_OBJECT) return null;
+            while (parser.nextToken() == JsonToken.FIELD_NAME) {
+                String field = parser.currentName();
+                JsonToken value = parser.nextToken();
+                if ("id".equals(field) && (value == JsonToken.VALUE_STRING || value == JsonToken.VALUE_NUMBER_INT))
+                    return parser.getText();
+                parser.skipChildren();
+            }
+        } catch (IOException ignored) {
+            // The malformed prefix contained no usable id.
+        }
+        return null;
     }
 
     void closeResources() {
@@ -163,8 +200,8 @@ public final class Backend {
 
     void handle(JsonNode request) {
         String id = request.path("id").asText();
-        JsonNode params = request.path("params");
         try {
+            JsonNode params = request.path("params");
             Object result = switch (request.path("method").asText()) {
                 case "configureBrowserBridge" -> {
                     browsers.configure(identifier(params,"projectId"), required(params,"url"));
@@ -214,9 +251,11 @@ public final class Backend {
                         required(params, "fromDigest"), required(params, "toDigest"));
                 case "uninstallExternalPlugin" -> pluginRegistry(params).uninstall(required(params, "pluginId"));
                 case "listMcpServers" -> mcpRegistry(params).list();
-                case "saveMcpServer" -> mcpRegistry(params).save(params.path("server"));
+                case "saveMcpServer" -> mcpRegistry(params).save(
+                        params.path("server"), params.path("expectedDigest").asText(null));
                 case "setMcpServerEnabled" -> mcpRegistry(params).setEnabled(
-                        required(params, "serverId"), params.path("enabled").asBoolean(false));
+                        required(params, "serverId"), params.path("enabled").asBoolean(false),
+                        params.path("expectedDigest").asText(null));
                 case "testMcpServer" -> mcpRegistry(params).test(required(params, "serverId"));
                 case "removeMcpServer" -> mcpRegistry(params).remove(required(params, "serverId"));
                 case "checkpoints" -> checkpointStore(params).list(params.path("sessionId").asText(""));
@@ -282,7 +321,8 @@ public final class Backend {
                 default -> throw new IllegalArgumentException("未知操作。");
             };
             send(Map.of("id", id, "result", result));
-        } catch (Exception error) {
+        } catch (Throwable error) {
+            if (error instanceof Error) error.printStackTrace(System.err);
             send(Map.of("id", id, "error", describe(error)));
         }
     }

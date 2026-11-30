@@ -9,7 +9,7 @@ export function navigationAddress(raw) {
     if (/^https?:/i.test(value)) {
       try { return new URL(value.replace(/ /g, '%20')).href; } catch { return value; }
     }
-    return value;
+    return '';
   }
   if (value.startsWith('//')) {
     try { return new URL('https:' + value).href; } catch { return 'https:' + value; }

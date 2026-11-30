@@ -21,6 +21,20 @@ class McpServerManagerTest {
     @TempDir Path tempDir;
 
     @Test
+    void concurrentEditInvalidatesTheConfigurationShownForConfirmation() {
+        try (var manager = new McpServerManager(tempDir)) {
+            var input = JSON.createObjectNode().put("id", "demo").put("enabled", false).put("command", "one");
+            String original = manager.save(input, "").digest();
+            String updated = manager.save(input.put("command", "two"), original).digest();
+            assertThrows(IllegalStateException.class, () -> manager.setEnabled("demo", true, original));
+            assertThrows(IllegalStateException.class, () -> manager.save(input, original));
+            assertThrows(IllegalStateException.class, () -> manager.save(input, ""));
+            assertEquals(updated, manager.list().get(0).digest());
+            assertFalse(manager.list().get(0).enabled());
+        }
+    }
+
+    @Test
     void mcpCoreJacksonMapperIsPresentOnClasspath() throws Exception {
         var mapper = new JacksonMcpJsonMapper(JSON);
         assertEquals("{\"ok\":true}", mapper.writeValueAsString(java.util.Map.of("ok", true)));

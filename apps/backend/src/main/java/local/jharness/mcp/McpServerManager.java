@@ -102,16 +102,15 @@ public final class McpServerManager implements AutoCloseable {
     }
 
     public Status save(JsonNode input) {
+        return save(input, null);
+    }
+
+    public Status save(JsonNode input, String expectedDigest) {
         StoredServer parsed = parseEntry(input);
         return update(() -> {
             var records = new ArrayList<>(load());
-            int index = -1;
-            for (int i = 0; i < records.size(); i++) {
-                if (records.get(i).id().equals(parsed.id())) {
-                    index = i;
-                    break;
-                }
-            }
+            int index = findIndex(records, parsed.id());
+            checkDigest(records, index, expectedDigest);
             if (index >= 0) {
                 records.set(index, parsed);
             } else {
@@ -132,10 +131,15 @@ public final class McpServerManager implements AutoCloseable {
     }
 
     public Status setEnabled(String id, boolean enabled) {
+        return setEnabled(id, enabled, null);
+    }
+
+    public Status setEnabled(String id, boolean enabled, String expectedDigest) {
         String cleanId = validateId(id);
         return update(() -> {
             var records = new ArrayList<>(load());
             int index = findIndex(records, cleanId);
+            checkDigest(records, index, expectedDigest);
             if (index < 0) throw new IllegalArgumentException("找不到 MCP 服务：" + cleanId);
             StoredServer updated = records.get(index).withEnabled(enabled);
             records.set(index, updated);
@@ -375,6 +379,13 @@ public final class McpServerManager implements AutoCloseable {
             throw new IllegalArgumentException("MCP 服务标识需为 1–48 位字母、数字、下划线或连字符。");
         }
         return id;
+    }
+
+    // Compare inside the same config-file lock as the write. An empty digest expects a new entry.
+    private static void checkDigest(List<StoredServer> records, int index, String expected) {
+        if (expected != null && !expected.equals(index < 0 ? "" : digest(records.get(index)))) {
+            throw new IllegalStateException("MCP 服务配置已更改，请刷新后重试。");
+        }
     }
 
     private static int findIndex(List<StoredServer> list, String id) {

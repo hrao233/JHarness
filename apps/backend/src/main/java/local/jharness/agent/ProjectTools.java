@@ -1270,12 +1270,37 @@ public final class ProjectTools {
             "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
             "lpt\u00b9", "lpt\u00b2", "lpt\u00b3");
 
+    private static final Set<String> ALLOWED_HIDDEN_NAMES = Set.of(
+            ".github",
+            ".agents",
+            ".codex-plugin",
+            ".gitignore",
+            ".gitattributes",
+            ".gitmodules",
+            ".editorconfig",
+            ".prettierrc",
+            ".prettierrc.json",
+            ".prettierrc.yml",
+            ".prettierrc.yaml",
+            ".eslintrc",
+            ".eslintrc.json",
+            ".eslintrc.cjs",
+            ".eslintrc.js",
+            ".nvmrc",
+            ".node-version",
+            ".java-version",
+            ".python-version",
+            ".tool-versions",
+            ".dockerignore",
+            ".npmignore");
+
     static boolean visible(Path path) {
         String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
         int dot = name.indexOf('.');
         String stem = dot >= 0 ? name.substring(0, dot) : name;
-        return !name.startsWith(".") && !name.endsWith(".") && !name.endsWith(" ")
-                && !name.contains(":") && !WINDOWS_RESERVED_STEMS.contains(stem)
+        boolean allowedHidden = ALLOWED_HIDDEN_NAMES.contains(name);
+        return (!name.startsWith(".") || allowedHidden) && !name.endsWith(".") && !name.endsWith(" ")
+                && !name.contains(":") && (allowedHidden || !WINDOWS_RESERVED_STEMS.contains(stem))
                 && !name.equals("node_modules") && !name.equals("target")
                 && !name.equals("build") && !name.equals("dist")
                 && !name.endsWith(".pem") && !name.endsWith(".key")

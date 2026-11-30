@@ -22,7 +22,7 @@ before(async () => {
   });
   const convMod = { exports: {} };
   new Function('exports', 'module', 'require', convBundle.output[0].code)(
-    convMod.exports, convMod, () => ({})
+    convMod.exports, convMod, id => id === 'react' ? require('react') : ({})
   );
   conversationLinkUrl = convMod.exports.conversationLinkUrl;
 
@@ -43,6 +43,22 @@ before(async () => {
     browserMod.exports, browserMod, () => ({})
   );
   navigationAddress = browserMod.exports.navigationAddress;
+});
+
+test('both browser address inputs reject non-web schemes', () => {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const shell = fs.readFileSync(path.resolve(__dirname, '../electron/browser-shell.html'), 'utf8');
+  const start = shell.indexOf('    function navigationAddress(raw)');
+  const end = shell.indexOf('    function showError(', start);
+  const shellAddress = vm.runInNewContext('(' + shell.slice(start, end).trim() + ')', { URL, encodeURIComponent });
+  for (const normalize of [navigationAddress, shellAddress]) {
+    for (const value of ['javascript:alert(1)', 'file:///C:/secret', 'data:text/plain,hello']) {
+      assert.equal(normalize(value), '');
+    }
+    assert.equal(normalize('localhost:3000'), 'http://localhost:3000/');
+    assert.equal(normalize('https://example.com'), 'https://example.com/');
+  }
 });
 
 test('validates clickable HTTP(S) conversation links and rejects unsafe or local-file targets', () => {

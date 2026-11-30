@@ -597,4 +597,55 @@ class ToolCallsAccumulatorTest {
                 "sig".getBytes(),
                 (byte[]) toolCall.getMetadata().get(ToolUseBlock.METADATA_THOUGHT_SIGNATURE));
     }
+
+    @Test
+    @DisplayName("Should correlate interleaved parallel id-less fragments by streamIndex and strip internal metadata")
+    void testInterleavedParallelFragmentsCorrelatedByStreamIndex() {
+        // Both headers arrive first (leaving lastToolCallKey on call_2)
+        accumulator.add(
+                ToolUseBlock.builder()
+                        .id("call_1")
+                        .name("read_file")
+                        .content("{\"path\":")
+                        .metadata(Map.of(ToolUseBlock.METADATA_STREAM_INDEX, 0))
+                        .build());
+        accumulator.add(
+                ToolUseBlock.builder()
+                        .id("call_2")
+                        .name("read_file")
+                        .content("{\"path\":")
+                        .metadata(Map.of(ToolUseBlock.METADATA_STREAM_INDEX, 1))
+                        .build());
+
+        // Interleaved fragments omit id and name, carrying only streamIndex
+        accumulator.add(
+                ToolUseBlock.builder()
+                        .id("")
+                        .name("__fragment__")
+                        .content("\"first.txt\"}")
+                        .metadata(Map.of(ToolUseBlock.METADATA_STREAM_INDEX, 0))
+                        .build());
+        accumulator.add(
+                ToolUseBlock.builder()
+                        .id("")
+                        .name("__fragment__")
+                        .content("\"second.txt\"}")
+                        .metadata(Map.of(ToolUseBlock.METADATA_STREAM_INDEX, 1))
+                        .build());
+
+        List<ToolUseBlock> result = accumulator.buildAllToolCalls();
+        assertEquals(2, result.size());
+
+        ToolUseBlock first = result.get(0);
+        ToolUseBlock second = result.get(1);
+        assertEquals("call_1", first.getId());
+        assertEquals("first.txt", first.getInput().get("path"));
+        assertFalse(first.hasMalformedArguments());
+        assertFalse(first.getMetadata().containsKey(ToolUseBlock.METADATA_STREAM_INDEX));
+
+        assertEquals("call_2", second.getId());
+        assertEquals("second.txt", second.getInput().get("path"));
+        assertFalse(second.hasMalformedArguments());
+        assertFalse(second.getMetadata().containsKey(ToolUseBlock.METADATA_STREAM_INDEX));
+    }
 }

@@ -64,6 +64,8 @@ public final class PluginProcessFixture {
                                                     "JHARNESS_PLUGIN_FIXTURE"))));
                 } else if (method.equals("fail")) {
                     respond(json, output, Map.of("id", id, "error", "expected failure"));
+                } else if (method.equals("hang")) {
+                    Thread.sleep(60_000);
                 } else {
                     respond(json, output, Map.of("id", id, "error", "unknown method"));
                 }

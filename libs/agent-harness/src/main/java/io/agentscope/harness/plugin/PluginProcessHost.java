@@ -145,6 +145,7 @@ public final class PluginProcessHost implements AutoCloseable {
         synchronized (this) {
             ensureOpen();
             String id = Long.toString(requestIds.incrementAndGet());
+            Future<JsonNode> response = null;
             try {
                 input.write(
                         json.writeValueAsString(
@@ -157,7 +158,7 @@ public final class PluginProcessHost implements AutoCloseable {
                                         params == null ? Map.of() : params)));
                 input.newLine();
                 input.flush();
-                Future<JsonNode> response = reader.submit(() -> readResponse(id));
+                response = reader.submit(() -> readResponse(id));
                 return response.get(requestTimeout.toMillis(), TimeUnit.MILLISECONDS);
             } catch (ExecutionException error) {
                 Throwable cause = error.getCause();
@@ -168,11 +169,20 @@ public final class PluginProcessHost implements AutoCloseable {
                                 + (cause == null ? error.getMessage() : cause.getMessage()),
                         cause);
             } catch (TimeoutException error) {
+                if (response != null) {
+                    response.cancel(true);
+                }
+                closeForcibly();
                 throw new PluginProcessException("Plugin request timed out: " + method, error);
             } catch (InterruptedException error) {
+                if (response != null) {
+                    response.cancel(true);
+                }
+                closeForcibly();
                 Thread.currentThread().interrupt();
                 throw new PluginProcessException("Plugin request interrupted: " + method, error);
             } catch (IOException error) {
+                closeForcibly();
                 throw new PluginProcessException("Plugin protocol write failed: " + method, error);
             }
         }
@@ -226,6 +236,18 @@ public final class PluginProcessHost implements AutoCloseable {
         if (closed || !process.isAlive()) {
             throw new PluginProcessException(
                     "Plugin process is not running. " + diagnostics());
+        }
+    }
+
+    private synchronized void closeForcibly() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        try {
+            process.destroyForcibly();
+        } finally {
+            reader.shutdownNow();
         }
     }
 

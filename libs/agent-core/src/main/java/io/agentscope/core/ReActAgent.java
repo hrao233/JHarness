@@ -2234,6 +2234,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          */
         int soForceToolChoiceCount;
 
+        /**
+         * Cumulative count of hook-triggered {@code gotoReasoning} re-entries in this call.
+         * Bounded independently so a misbehaving hook cannot cause unbounded model calls even
+         * though {@code gotoReasoning} bypasses {@code maxIters}.
+         */
+        static final int MAX_GOTO_REASONING_RETRIES = 5;
+        int gotoReasoningCount;
+
         /** Placeholder sentence written to the tool_result of a returnDirect tool. */
         private static final String RETURN_DIRECT_PLACEHOLDER =
                 "Tool call completed. The result has been presented to the user as the final output"
@@ -3082,7 +3090,18 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     if (gotoMsgs != null) {
                                         state.contextMutable().addAll(gotoMsgs);
                                     }
-                                    return reasoning(iter + 1, true);
+                                    if (gotoReasoningCount < MAX_GOTO_REASONING_RETRIES) {
+                                        gotoReasoningCount++;
+                                        return reasoning(iter + 1, true);
+                                    }
+                                    log.warn(
+                                            "PostReasoning gotoReasoning limit ({}) reached;"
+                                                    + " stopping extra reasoning retries and"
+                                                    + " summarizing (agent={}#{})",
+                                            MAX_GOTO_REASONING_RETRIES,
+                                            getAgentId(),
+                                            getName());
+                                    return summarizing();
                                 }
 
                                 // Check finish conditions

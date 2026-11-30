@@ -53,6 +53,14 @@ public final class ToolUseBlock extends ContentBlock {
      */
     public static final String METADATA_MALFORMED_ARGUMENTS = "malformedArguments";
 
+    /**
+     * Internal metadata key carrying the provider's streaming tool-call slot index (Integer value)
+     * so {@link io.agentscope.core.agent.accumulator.ToolCallsAccumulator} can correlate parallel
+     * streaming tool-call fragments even when continuation chunks omit {@code id} and {@code name}.
+     * Stripped when building finalized {@link ToolUseBlock}s.
+     */
+    public static final String METADATA_STREAM_INDEX = "streamIndex";
+
     private final String id;
     private final String name;
     private final Map<String, Object> input;

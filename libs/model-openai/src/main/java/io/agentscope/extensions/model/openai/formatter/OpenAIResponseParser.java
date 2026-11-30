@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -510,16 +511,14 @@ public class OpenAIResponseParser {
                                         }
                                     }
 
-                                    if (toolCallId == null) {
-                                        toolCallId = "streaming_" + System.currentTimeMillis();
-                                    }
                                     if (arguments == null) {
                                         arguments = "";
                                     }
 
                                     log.debug(
-                                            "Streaming tool call chunk: id={}, name={},"
+                                            "Streaming tool call chunk: index={}, id={}, name={},"
                                                     + " arguments={}, signature={}",
+                                            toolIndex,
                                             toolCallId,
                                             toolName,
                                             arguments,
@@ -530,6 +529,15 @@ public class OpenAIResponseParser {
                                     if (toolName != null
                                             && ToolValidator.requireNonBlank(
                                                     "OpenAI", toolName, toolCallId)) {
+                                        if (toolCallId == null || toolCallId.isEmpty()) {
+                                            toolCallId =
+                                                    toolIndex != null
+                                                            ? "streaming_"
+                                                                    + toolIndex
+                                                                    + "_"
+                                                                    + UUID.randomUUID()
+                                                            : "streaming_" + UUID.randomUUID();
+                                        }
                                         // First chunk with complete metadata (has tool name)
                                         Map<String, Object> argsMap = new HashMap<>();
 
@@ -561,6 +569,10 @@ public class OpenAIResponseParser {
                                                     ToolUseBlock.METADATA_THOUGHT_SIGNATURE,
                                                     thoughtSignature);
                                         }
+                                        if (toolIndex != null) {
+                                            metadata.put(
+                                                    ToolUseBlock.METADATA_STREAM_INDEX, toolIndex);
+                                        }
 
                                         contentBlocks.add(
                                                 ToolUseBlock.builder()
@@ -571,7 +583,9 @@ public class OpenAIResponseParser {
                                                         .metadata(metadata)
                                                         .build());
                                         log.debug(
-                                                "Added streaming tool call chunk: id={}, name={}",
+                                                "Added streaming tool call chunk: index={}, id={},"
+                                                        + " name={}",
+                                                toolIndex,
                                                 toolCallId,
                                                 toolName);
                                     } else if (!arguments.isEmpty() || thoughtSignature != null) {
@@ -583,10 +597,14 @@ public class OpenAIResponseParser {
                                                     ToolUseBlock.METADATA_THOUGHT_SIGNATURE,
                                                     thoughtSignature);
                                         }
+                                        if (toolIndex != null) {
+                                            metadata.put(
+                                                    ToolUseBlock.METADATA_STREAM_INDEX, toolIndex);
+                                        }
 
                                         contentBlocks.add(
                                                 ToolUseBlock.builder()
-                                                        .id("")
+                                                        .id(toolCallId != null ? toolCallId : "")
                                                         .name(FRAGMENT_PLACEHOLDER)
                                                         .input(new HashMap<>())
                                                         .content(arguments)

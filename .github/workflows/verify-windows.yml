@@ -2,7 +2,7 @@ name: Verify Windows Build
 
 on:
   push:
-    branches: [main, feat/agentscope-lite-foundation]
+    branches: [main, 'feat/**', 'feature/**']
   pull_request:
 
 jobs:
@@ -31,6 +31,8 @@ jobs:
         run: npm test
       - name: Package Windows application
         run: npm run package:win
+      - name: Verify release manifest
+        run: npm run verify:release
       - name: Recheck package budgets
         run: npm run check:budgets
       - name: Retain verified Windows bundle

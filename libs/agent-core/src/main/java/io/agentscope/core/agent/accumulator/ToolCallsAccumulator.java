@@ -23,6 +23,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -47,6 +48,8 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
     // Map to support multiple parallel tool calls
     // Key: tool identifier (ID, name, or index)
     private final Map<String, ToolCallBuilder> builders = new LinkedHashMap<>();
+    // Maps provider streaming slot index -> builder key so interleaved fragments correlate reliably
+    private final Map<Integer, String> indexToKey = new HashMap<>();
     private int nextIndex = 0;
 
     // Track the last tool call key for streaming chunks without ID
@@ -150,6 +153,10 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
             // refuse execution instead of silently running the call with {}.
             String contentStr;
             Map<String, Object> finalMetadata = metadata;
+            if (finalMetadata.containsKey(ToolUseBlock.METADATA_STREAM_INDEX)) {
+                finalMetadata = new HashMap<>(finalMetadata);
+                finalMetadata.remove(ToolUseBlock.METADATA_STREAM_INDEX);
+            }
             boolean malformed;
             if (rawContentStr.isEmpty()) {
                 contentStr = "{}";
@@ -164,7 +171,9 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
                 malformed = true;
             }
             if (malformed) {
-                finalMetadata = new HashMap<>(metadata);
+                if (finalMetadata == metadata) {
+                    finalMetadata = new HashMap<>(metadata);
+                }
                 finalMetadata.put(ToolUseBlock.METADATA_MALFORMED_ARGUMENTS, true);
             }
 
@@ -214,7 +223,7 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
         }
 
         private String generateId() {
-            return "tool_call_" + System.currentTimeMillis();
+            return "tool_call_" + UUID.randomUUID();
         }
     }
 
@@ -251,9 +260,14 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
      * </ol>
      */
     private String determineKey(ToolUseBlock block) {
+        Integer streamIndex = extractStreamIndex(block);
+
         // 1. Prefer tool ID if non-empty
         if (block.getId() != null && !block.getId().isEmpty()) {
             String key = block.getId();
+            if (streamIndex != null) {
+                indexToKey.put(streamIndex, key);
+            }
             // Remember this key if it's not a placeholder
             if (block.getName() != null && !isPlaceholder(block.getName())) {
                 lastToolCallKey = key;
@@ -261,7 +275,24 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
             return key;
         }
 
-        // 2. Use tool name (non-placeholder)
+        // 2. Correlate by provider streaming slot index when present (handles interleaved parallel
+        //    tool-call fragments that omit id and name)
+        if (streamIndex != null) {
+            String existingKey = indexToKey.get(streamIndex);
+            if (existingKey != null) {
+                return existingKey;
+            }
+            String key = "stream_index:" + streamIndex;
+            indexToKey.put(streamIndex, key);
+            if (block.getName() != null
+                    && !block.getName().isEmpty()
+                    && !isPlaceholder(block.getName())) {
+                lastToolCallKey = key;
+            }
+            return key;
+        }
+
+        // 3. Use tool name (non-placeholder)
         if (block.getName() != null
                 && !block.getName().isEmpty()
                 && !isPlaceholder(block.getName())) {
@@ -270,17 +301,31 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
             return key;
         }
 
-        // 3. If this is a fragment (placeholder or empty continuation name) and we
+        // 4. If this is a fragment (placeholder or empty continuation name) and we
         //    have a last key, reuse it
         boolean emptyContinuationName = block.getName() != null && block.getName().isEmpty();
         if ((isPlaceholder(block.getName()) || emptyContinuationName) && lastToolCallKey != null) {
             return lastToolCallKey;
         }
 
-        // 4. Use index (for chunks without any identifier)
+        // 5. Use index (for chunks without any identifier)
         String key = "index:" + nextIndex++;
         lastToolCallKey = key;
         return key;
+    }
+
+    private Integer extractStreamIndex(ToolUseBlock block) {
+        if (block.getMetadata() == null || block.getMetadata().isEmpty()) {
+            return null;
+        }
+        Object raw = block.getMetadata().get(ToolUseBlock.METADATA_STREAM_INDEX);
+        if (raw instanceof Integer i) {
+            return i;
+        }
+        if (raw instanceof Number n) {
+            return n.intValue();
+        }
+        return null;
     }
 
     private boolean isPlaceholder(String name) {
@@ -405,6 +450,7 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
     @Override
     public void reset() {
         builders.clear();
+        indexToKey.clear();
         nextIndex = 0;
         lastToolCallKey = null;
     }

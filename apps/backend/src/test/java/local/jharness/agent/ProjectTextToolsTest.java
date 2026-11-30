@@ -146,4 +146,47 @@ class ProjectTextToolsTest {
         assertEquals("SUCCESS", tools.delete("moved/nested/renamed.txt").getState().name());
         assertFalse(Files.exists(project.resolve("moved/nested/renamed.txt")));
     }
+
+    @Test
+    void allowsSafeProjectDotfilesWhileBlockingSensitiveHiddenEntries() throws Exception {
+        var tools = new ProjectTools(project, (op, path, before, after, denied, action) -> action.get());
+
+        // Safe project dotfiles & dot-directories
+        Files.createDirectories(project.resolve(".github/workflows"));
+        Files.writeString(project.resolve(".github/workflows/verify.yml"), "name: CI\n");
+        Files.createDirectories(project.resolve(".agents/skills/demo"));
+        Files.writeString(project.resolve(".agents/skills/demo/SKILL.md"), "# Demo Skill\n");
+        Files.createDirectories(project.resolve("plugins/sample/.codex-plugin"));
+        Files.writeString(project.resolve("plugins/sample/.codex-plugin/plugin.json"), "{\"name\":\"sample\"}\n");
+        Files.writeString(project.resolve(".gitignore"), "target/\n");
+
+        // Sensitive hidden entries that must remain blocked
+        Files.writeString(project.resolve(".env"), "SECRET=1\n");
+        Files.writeString(project.resolve(".env.local"), "SECRET=2\n");
+        Files.createDirectories(project.resolve(".git"));
+        Files.writeString(project.resolve(".git/config"), "[core]\n");
+        Files.createDirectories(project.resolve(".ssh"));
+        Files.writeString(project.resolve(".ssh/id_rsa"), "private\n");
+
+        assertEquals("name: CI\n", output(tools.read(".github/workflows/verify.yml", null, null)));
+        assertEquals("# Demo Skill\n", output(tools.read(".agents/skills/demo/SKILL.md", null, null)));
+        assertEquals("{\"name\":\"sample\"}\n", output(tools.read("plugins/sample/.codex-plugin/plugin.json", null, null)));
+        assertEquals("target/\n", output(tools.read(".gitignore", null, null)));
+
+        String found = output(tools.search("*.yml", null)).replace('\\', '/');
+        assertTrue(found.contains(".github/workflows/verify.yml"));
+
+        String listed = output(tools.list("."));
+        assertTrue(listed.contains(".github/"));
+        assertTrue(listed.contains(".agents/"));
+        assertTrue(listed.contains(".gitignore"));
+        assertFalse(listed.contains(".env"));
+        assertFalse(listed.contains(".git/"));
+        assertFalse(listed.contains(".ssh/"));
+
+        for (String blocked : java.util.List.of(".env", ".env.local", ".git/config", ".ssh/id_rsa")) {
+            assertEquals("ERROR", tools.read(blocked, null, null).getState().name(), blocked);
+            assertEquals("ERROR", tools.create(blocked + ".new", "x").getState().name(), blocked);
+        }
+    }
 }

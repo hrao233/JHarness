@@ -7,9 +7,21 @@ test('Phase 4 UI renders interrupted replies, residual session locks, and subage
   const { createServer } = await import('vite');
   const vite = await createServer({ configFile: false, server: { middlewareMode: true, hmr: false, watch: null } });
   try {
-    const { Conversation, SubagentCard, clearInterruptedDrafts, applySubagentEvent, markSubagentStopped } =
+    const { Conversation, SubagentCard, applyReviewEvent, clearInterruptedDrafts, applySubagentEvent, markSubagentStopped } =
       await vite.ssrLoadModule('/apps/ui/src/Conversation.jsx');
     const { TaskRecovery } = await vite.ssrLoadModule('/apps/ui/src/Composer.jsx');
+
+    let reviews = applyReviewEvent([], 'run1', { path: 'a', decision: 'PENDING' }, 'first');
+    reviews = applyReviewEvent(reviews, 'run1', { path: 'a', decision: 'PENDING' }, 'second');
+    reviews = applyReviewEvent(reviews, 'run1', { path: 'a', decision: 'APPROVE' }, 'unused');
+    assert.deepEqual(reviews.map(item => item.id), ['first', 'second']);
+    assert.equal(reviews[1].status, '自动审查已批准');
+    reviews = applyReviewEvent(reviews, 'run1', { path: 'a', decision: 'DENY' }, 'unused2');
+    assert.equal(reviews[0].id, 'first');
+    assert.equal(reviews[0].status, '自动审查已阻止');
+    reviews = applyReviewEvent(reviews, 'run2', { path: 'a', decision: 'ASK' }, 'third');
+    assert.equal(reviews[2].id, 'third');
+    assert.equal(reviews[2].status, '需要你批准');
 
     // 1. A partially streamed reply survives reopening the conversation.
     const conversationHtml = renderToStaticMarkup(React.createElement(Conversation, {

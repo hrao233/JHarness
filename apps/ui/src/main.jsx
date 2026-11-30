@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Globe, ChevronDown, ChevronRight, CircleHelp, FolderOpen, FolderPlus, House, MessageSquare, Plus, X, PanelLeft, PanelRight, Settings, SquarePen, Terminal, FileText } from 'lucide-react';
 import { ApprovalCard, Composer, InterruptedApprovals, TaskRecovery, effortLabels } from './Composer.jsx';
-import { Conversation, applySubagentEvent, clearInterruptedDrafts, markSubagentStopped } from './Conversation.jsx';
+import { Conversation, applyReviewEvent, applySubagentEvent, clearInterruptedDrafts, markSubagentStopped } from './Conversation.jsx';
 import { Navigation, NavigationPanel, inspectorTools } from './Navigation.jsx';
 import { MemoryPanel } from './MemoryPanel.jsx';
 import './style.css';
@@ -290,14 +290,8 @@ function App() {
       if (event === 'approval') return setApprovals(previous => [...previous, data]);
       if (event === 'approval-end') return setApprovals(previous => previous.filter(item => item.id !== data.id));
       if (event === 'review') {
-        const labels = { PENDING: '正在自动审查', APPROVE: '自动审查已批准', DENY: '自动审查已阻止', ASK: '需要你批准' };
-        setItems(previous => {
-          const id = current.id + ':review:' + data.path;
-          const index = previous.findLastIndex(item => item.id === id && item.status === labels.PENDING);
-          const item = { role: 'tool', id, name: data.path, status: labels[data.decision], args: '', output: '' };
-          if (index < 0) return [...previous, { ...item, id: data.decision === 'PENDING' ? id : crypto.randomUUID() }];
-          return previous.map((value, i) => i === index ? { ...item, id: crypto.randomUUID() } : value);
-        });
+        const id = crypto.randomUUID();
+        setItems(previous => applyReviewEvent(previous, current.id, data, id));
         return;
       }
       if (selection.current !== current.selection) return;

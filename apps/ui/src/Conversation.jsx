@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, Bookmark, Check, Copy, Ellipsis, FileText, GitBranch, Quote } from 'lucide-react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -62,12 +62,23 @@ export function Conversation({ items, sessionId, children, status, copy, quote, 
   const [active, setActive] = useState(0);
   const [atBottom, setAtBottom] = useState(true);
   const [preview, setPreview] = useState(null);
-  let turn = 0;
-  const rows = items.map((item, index) => {
-    if (item.turn !== undefined) turn = item.turn;
-    else if (item.role === 'user') turn++;
-    return { item, turn, index };
-  });
+  const callbacks = useRef({ copy, quote, onSave, onFork, openLink, stopSubagent });
+  callbacks.current = { copy, quote, onSave, onFork, openLink, stopSubagent };
+  const stableCopy = useCallback((...args) => callbacks.current.copy(...args), []);
+  const stableQuote = useCallback((...args) => callbacks.current.quote(...args), []);
+  const stableSave = useCallback((...args) => callbacks.current.onSave(...args), []);
+  const stableFork = useCallback((...args) => callbacks.current.onFork(...args), []);
+  const stableOpenLink = useCallback((...args) => callbacks.current.openLink(...args), []);
+  const stableStop = useCallback((item) => callbacks.current.stopSubagent(item), []);
+  const rows = useMemo(() => {
+    let turn = 0;
+    return items.map((item, index) => {
+      if (item.turn !== undefined) turn = item.turn;
+      else if (item.role === 'user') turn++;
+      return { item, turn, index };
+    });
+  }, [items]);
+  const groupedRows = useMemo(() => groupFileActivity(rows), [rows]);
   const prompts = rows.filter(({ item }) => item.role === 'user');
 
   function update() {
@@ -173,12 +184,12 @@ export function Conversation({ items, sessionId, children, status, copy, quote, 
     <div className="scroll" ref={scroll} onScroll={update}>
       <div className="thread" ref={thread}>
         {children}
-        {groupFileActivity(rows).map(({ item, turn, index, calls }) => calls
+        {groupedRows.map(({ item, turn, index, calls }) => calls
           ? <FileActivity key={'activity:' + (item.id || index)} calls={calls} run={run}
               onInspect={() => { follow.current = false; }}/>
           : item.role === 'subagent'
           ? <SubagentCard key={item.id} item={item}
-              onStop={stopSubagent && item.status === 'RUNNING' ? () => stopSubagent(item) : null}/>
+              onStop={stopSubagent && item.status === 'RUNNING' ? stableStop : null}/>
           : item.role === 'browser'
           ? <div className="browser-step" key={item.id}><strong>浏览器 · 第 {item.step} 步</strong>
             <span>{item.action}</span>{(() => {
@@ -193,7 +204,7 @@ export function Conversation({ items, sessionId, children, status, copy, quote, 
           : <Message key={sessionId + ':' + index} item={item} turn={turn}
             bookmark={saved.find(value => value.sessionId === sessionId && (value.messageId
               ? value.messageId === item.id : value.turn === turn && value.role === item.role && value.text === item.text))}
-            copy={copy} quote={quote} onSave={onSave} onFork={onFork} openLink={openLink}
+            copy={stableCopy} quote={quote ? stableQuote : null} onSave={stableSave} onFork={onFork ? stableFork : null} openLink={openLink ? stableOpenLink : null}
             canSave={!!item.id && !run}/>)}
         {status && <p className="muted" role="status">{status}</p>}
       </div>
@@ -201,6 +212,17 @@ export function Conversation({ items, sessionId, children, status, copy, quote, 
     {!!prompts.length && !atBottom && <button className="latest" title="跳到最新消息" aria-label="跳到最新消息"
       onClick={goBottom}><ArrowDown size={17}/></button>}
   </div>;
+}
+
+export function applyReviewEvent(items, runId, data, id) {
+  const labels = { PENDING: '正在自动审查', APPROVE: '自动审查已批准', DENY: '自动审查已阻止', ASK: '需要你批准' };
+  const index = data.decision === 'PENDING' ? -1 : items.findLastIndex(item =>
+    item.reviewRunId === runId && item.name === data.path && item.status === labels.PENDING);
+  if (index >= 0) {
+    return items.map((item, i) => i === index ? { ...item, status: labels[data.decision] } : item);
+  }
+  return [...items, { role: 'tool', id, reviewRunId: runId, name: data.path,
+    status: labels[data.decision], args: '', output: '' }];
 }
 
 const toolLabels = { start_background_command: '启动后台服务', stop_background_command: '停止后台服务' };
@@ -277,7 +299,7 @@ function seconds(value) {
   return ms >= 1000 ? (ms / 1000).toFixed(ms >= 10000 ? 0 : 1) + ' 秒' : Math.round(ms) + ' 毫秒';
 }
 
-export function SubagentCard({ item, onStop }) {
+export const SubagentCard = React.memo(function SubagentCard({ item, onStop }) {
   const [open, setOpen] = useState(false);
   const label = subagentRoles[item.agentRole] || item.agentRole || '子代理';
   const state = subagentStates[item.status] || item.status || '运行中';
@@ -291,7 +313,7 @@ export function SubagentCard({ item, onStop }) {
       <span className="subagent-role">{label}</span>
       <span className={'subagent-status' + (running ? ' running' : '')}>{state}</span>
       <small className="subagent-elapsed">{seconds(item.durationMs)}</small>
-      {onStop && <button type="button" className="secondary subagent-stop" onClick={onStop}>停止子代理</button>}
+      {onStop && <button type="button" className="secondary subagent-stop" onClick={() => onStop(item)}>停止子代理</button>}
     </div>
     {!!item.task && <p className="subagent-task" title={item.task}>{item.task}</p>}
     {current && <div className="subagent-current">进行中 · {current}</div>}
@@ -299,9 +321,9 @@ export function SubagentCard({ item, onStop }) {
       onClick={() => setOpen(!open)}>{open ? '收起结论' : '查看结论'}</button>}
     {!running && open && <pre className="subagent-result" tabIndex={0}>{item.result || '（子代理未返回内容）'}</pre>}
   </section>;
-}
+});
 
-function ToolRecord({ item }) {
+const ToolRecord = React.memo(function ToolRecord({ item }) {
   const [open, setOpen] = useState(false);
   const autoOpened = useRef(false);
   const shownOutput = item.output || item.liveOutput || '';
@@ -318,9 +340,9 @@ function ToolRecord({ item }) {
     {item.args && <pre>{item.args}</pre>}
     {shownOutput && <pre>{shownOutput}</pre>}
   </details>;
-}
+});
 
-function Message({ item, turn, bookmark, copy, quote, onSave, onFork, openLink, canSave }) {
+const Message = React.memo(function Message({ item, turn, bookmark, copy, quote, onSave, onFork, openLink, canSave }) {
   const [copied, setCopied] = useState(false);
   const reset = useRef(null);
   const menu = useRef(null);
@@ -380,4 +402,4 @@ function Message({ item, turn, bookmark, copy, quote, onSave, onFork, openLink, 
       </details>}
     </div>
   </article>;
-}
+});

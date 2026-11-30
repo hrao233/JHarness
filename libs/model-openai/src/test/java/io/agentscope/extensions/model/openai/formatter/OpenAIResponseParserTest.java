@@ -1160,5 +1160,67 @@ class OpenAIResponseParserTest {
             assertEquals(60, result.getUsage().getCachedTokens());
             assertEquals(0, result.getUsage().getReasoningTokens());
         }
+
+        @Test
+        @DisplayName("Should generate distinct IDs and preserve streamIndex for parallel id-less streaming tool calls")
+        void testParallelStreamingToolCallsWithoutIdsPreserveStreamIndex() {
+            OpenAIResponse headerChunk = new OpenAIResponse();
+            headerChunk.setObject("chat.completion.chunk");
+
+            OpenAIToolCall call0 = new OpenAIToolCall();
+            call0.setIndex(0);
+            call0.setId(null);
+            OpenAIFunction fn0 = new OpenAIFunction();
+            fn0.setName("read_file");
+            fn0.setArguments("{\"path\":");
+            call0.setFunction(fn0);
+
+            OpenAIToolCall call1 = new OpenAIToolCall();
+            call1.setIndex(1);
+            call1.setId(null);
+            OpenAIFunction fn1 = new OpenAIFunction();
+            fn1.setName("read_file");
+            fn1.setArguments("{\"path\":");
+            call1.setFunction(fn1);
+
+            OpenAIMessage delta = new OpenAIMessage();
+            delta.setToolCalls(List.of(call0, call1));
+            OpenAIChoice choice = new OpenAIChoice();
+            choice.setDelta(delta);
+            choice.setIndex(0);
+            headerChunk.setChoices(List.of(choice));
+
+            ChatResponse parsedHeader = parser.parseResponse(headerChunk, startTime);
+            assertEquals(2, parsedHeader.getContent().size());
+            ToolUseBlock block0 = (ToolUseBlock) parsedHeader.getContent().get(0);
+            ToolUseBlock block1 = (ToolUseBlock) parsedHeader.getContent().get(1);
+            assertNotNull(block0.getId());
+            assertNotNull(block1.getId());
+            assertTrue(!block0.getId().equals(block1.getId()), "parallel calls must have distinct IDs");
+            assertEquals(0, block0.getMetadata().get(ToolUseBlock.METADATA_STREAM_INDEX));
+            assertEquals(1, block1.getMetadata().get(ToolUseBlock.METADATA_STREAM_INDEX));
+
+            // Subsequent argument fragment without id or name must preserve streamIndex
+            OpenAIResponse fragChunk = new OpenAIResponse();
+            fragChunk.setObject("chat.completion.chunk");
+            OpenAIToolCall frag0 = new OpenAIToolCall();
+            frag0.setIndex(0);
+            OpenAIFunction fragFn0 = new OpenAIFunction();
+            fragFn0.setArguments("\"a.txt\"}");
+            frag0.setFunction(fragFn0);
+
+            OpenAIMessage fragDelta = new OpenAIMessage();
+            fragDelta.setToolCalls(List.of(frag0));
+            OpenAIChoice fragChoice = new OpenAIChoice();
+            fragChoice.setDelta(fragDelta);
+            fragChoice.setIndex(0);
+            fragChunk.setChoices(List.of(fragChoice));
+
+            ChatResponse parsedFrag = parser.parseResponse(fragChunk, startTime);
+            assertEquals(1, parsedFrag.getContent().size());
+            ToolUseBlock fragBlock = (ToolUseBlock) parsedFrag.getContent().get(0);
+            assertEquals("", fragBlock.getId());
+            assertEquals(0, fragBlock.getMetadata().get(ToolUseBlock.METADATA_STREAM_INDEX));
+        }
     }
 }

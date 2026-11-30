@@ -3,8 +3,11 @@ const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
 const { randomUUID } = require('node:crypto');
 const { createInterface } = require('node:readline');
+const { finished } = require('node:stream/promises');
 const { existsSync, mkdirSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
+const { BackendStderr } = require('./backend-stderr.cjs');
+const { createMcpActions } = require('./mcp-confirmation.cjs');
 const { importAttachment, projectParts, label } = require('./context-parts.cjs');
 const { createManager } = require('./worktree-manager.cjs');
 const maintenance = require('./data-maintenance.cjs');
@@ -16,6 +19,7 @@ const git = promisify(execFile);
 
 let win;
 let backend;
+let backendLogFlushed;
 const browserPanes = require('./browser-pane.cjs').createBrowserPanes(() => win,
   (projectId, url) => call('configureBrowserBridge', { projectId, url }),
   message => { if (win && !win.isDestroyed()) win.webContents.send('jh:event', message); });
@@ -106,10 +110,21 @@ function startBackend(directory) {
     if (message.error) request.reject(new Error(message.error));
     else request.resolve(message.result);
   });
-  backend.stderr.resume();
+  const diagnostics = new BackendStderr(app.getPath('userData'));
+  backendLogFlushed = finished(diagnostics).catch(() => {});
+  backend.stderr.once('error', () => diagnostics.end());
+  backend.stderr.pipe(diagnostics);
   backend.stdin.on('error', () => {});
-  function fail() {
+  const child = backend;
+  function fail(reason) {
+    if (backend !== child) return;
     backend = undefined;
+    if (!quitting) {
+      // Reject RPCs on exit immediately, but read the final diagnostic after stderr closes.
+      child.once('close', () => {
+        console.error(['Java 后端已退出。', reason, diagnostics.summary()].filter(Boolean).join(' '));
+      });
+    }
     for (const request of pending.values()) {
       clearTimeout(request.timer);
       request.reject(new Error('Java 后端已退出。请重新打开 JHarness。'));
@@ -123,8 +138,8 @@ function startBackend(directory) {
     }
     activeRuns.clear();
   }
-  backend.once('error', fail);
-  backend.once('exit', fail);
+  backend.once('error', error => fail(error.message));
+  backend.once('exit', (code, signal) => fail(signal ? 'signal=' + signal : 'code=' + code));
 }
 
 async function call(method, params = {}) {
@@ -341,6 +356,15 @@ async function initializeAutomations() {
 }
 
 function register() {
+  function handleMain(channel, fn) {
+    ipcMain.handle(channel, (event, ...args) => {
+      if (!win || win.isDestroyed() || event.sender !== win.webContents) {
+        throw new Error('拒绝来自未知窗口的请求。');
+      }
+      return fn(event, ...args);
+    });
+  }
+
   function browserProject(event, projectId) {
     const trusted = (win && !win.isDestroyed() && event.sender === win.webContents)
       || browserPanes.ownsSender(event.sender, projectId);
@@ -381,8 +405,8 @@ function register() {
     }
     return true;
   });
-  ipcMain.handle('jh:state', () => publicSettings());
-  ipcMain.handle('jh:memory', (_, projectId, operation, input = {}) => {
+  handleMain('jh:state', () => publicSettings());
+  handleMain('jh:memory', (_, projectId, operation, input = {}) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) throw new Error('找不到项目。');
     if (operation === 'list') return call('memoryList', { projectId });
@@ -398,24 +422,24 @@ function register() {
     }
     throw new Error('未知的记忆操作。');
   });
-  ipcMain.handle('jh:copy', (_, text) => {
+  handleMain('jh:copy', (_, text) => {
     if (typeof text !== 'string') throw new Error('无法复制此内容。');
     clipboard.writeText(text);
   });
-  ipcMain.handle('jh:bookmarks', async () => {
+  handleMain('jh:bookmarks', async () => {
     await migrateBookmarks();
     return call('listBookmarks');
   });
-  ipcMain.handle('jh:bookmark-add', async (_, { projectId, sessionId, messageId }) => {
+  handleMain('jh:bookmark-add', async (_, { projectId, sessionId, messageId }) => {
     const selected = context(projectId, sessionId);
     await migrateBookmarks();
     return call('addBookmark', { ...selected, messageId });
   });
-  ipcMain.handle('jh:bookmark-remove', async (_, id) => {
+  handleMain('jh:bookmark-remove', async (_, id) => {
     await migrateBookmarks();
     return call('removeBookmark', { id });
   });
-  ipcMain.handle('jh:search-sessions', (_, query) => {
+  handleMain('jh:search-sessions', (_, query) => {
     if (typeof query !== 'string' || !query.trim() || query.length > 160) return [];
     const sessions = settings().projects.flatMap(project => project.sessions.map(session => ({
       projectId: project.id, sessionId: session.id, projectName: project.name, title: session.title,
@@ -448,15 +472,15 @@ function register() {
       throw new Error('无法读取当前项目的 Git 状态。');
     }
   }
-  ipcMain.handle('jh:git-review', (_, projectId) => gitReview(projectId));
-  ipcMain.handle('jh:git-commit-message', async (_, projectId, modelId) => {
+  handleMain('jh:git-review', (_, projectId) => gitReview(projectId));
+  handleMain('jh:git-commit-message', async (_, projectId, modelId) => {
     const { status, unstaged, staged, hasChanges } = await gitReview(projectId);
     if (!hasChanges) throw new Error('当前没有可提交的 Git 改动。');
     const { model } = conversationModel({ modelId });
     return call('generateCommitMessage', { ...model, status: status.split('\n').slice(1).join('\n').slice(0, 4000),
       diff: [staged, unstaged].filter(Boolean).join('\n').slice(0, 24000) });
   });
-  ipcMain.handle('jh:worktree-create', async (_, projectId, requestedName = '') => {
+  handleMain('jh:worktree-create', async (_, projectId, requestedName = '') => {
     const parent = settings().projects.find(item => item.id === projectId);
     if (!parent) throw new Error('找不到项目。');
     if (parent.worktree) throw new Error('不能从隔离工作树继续创建嵌套工作树。');
@@ -488,7 +512,7 @@ function register() {
     }
     return project;
   });
-  ipcMain.handle('jh:worktree-status', async (_, projectId) => {
+  handleMain('jh:worktree-status', async (_, projectId) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) throw new Error('找不到项目。');
     try {
@@ -502,19 +526,19 @@ function register() {
       throw error;
     }
   });
-  ipcMain.handle('jh:worktree-review', async (_, projectId) => {
+  handleMain('jh:worktree-review', async (_, projectId) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project?.worktree) throw new Error('当前项目不是隔离工作树。');
     return managedWorktrees().review(project.worktree);
   });
-  ipcMain.handle('jh:worktree-integrate', async (_, projectId) => {
+  handleMain('jh:worktree-integrate', async (_, projectId) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project?.worktree) throw new Error('当前项目不是隔离工作树。');
     const parent = settings().projects.find(item => item.id === project.worktree.parentProjectId);
     if (!parent || parent.worktree) throw new Error('找不到工作树的来源项目。');
     return managedWorktrees().integrate(project.worktree, parent.directory);
   });
-  ipcMain.handle('jh:worktree-remove', async (_, projectId, force = false) => {
+  handleMain('jh:worktree-remove', async (_, projectId, force = false) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) throw new Error('找不到项目。');
     if (!project.worktree) throw new Error('当前项目不是隔离工作树。');
@@ -523,8 +547,8 @@ function register() {
     changeSettings(state => { state.projects = state.projects.filter(item => item.id !== projectId); });
     return true;
   });
-  ipcMain.handle('jh:maintenance-status', () => maintenance.status(app.getPath('userData')));
-  ipcMain.handle('jh:maintenance-create-backup', async () => {
+  handleMain('jh:maintenance-status', () => maintenance.status(app.getPath('userData')));
+  handleMain('jh:maintenance-create-backup', async () => {
     const selected = await dialog.showOpenDialog(win, {
       title: '选择备份保存位置',
       properties: ['openDirectory', 'createDirectory']
@@ -532,7 +556,7 @@ function register() {
     if (selected.canceled || !selected.filePaths[0]) return null;
     return maintenance.createBackup(app.getPath('userData'), selected.filePaths[0]);
   });
-  ipcMain.handle('jh:maintenance-inspect-backup', async () => {
+  handleMain('jh:maintenance-inspect-backup', async () => {
     const selected = await dialog.showOpenDialog(win, {
       title: '选择 JHarness 备份目录',
       properties: ['openDirectory']
@@ -540,7 +564,7 @@ function register() {
     if (selected.canceled || !selected.filePaths[0]) return null;
     return maintenance.inspectBackup(selected.filePaths[0]);
   });
-  ipcMain.handle('jh:maintenance-restore', async (_, backupDirectory) => {
+  handleMain('jh:maintenance-restore', async (_, backupDirectory) => {
     if (activeRuns.size) throw new Error('请等待所有任务结束后再恢复数据。');
     const result = await maintenance.restoreBackup(app.getPath('userData'), backupDirectory);
     setTimeout(() => {
@@ -549,12 +573,12 @@ function register() {
     }, 900);
     return result;
   });
-  ipcMain.handle('jh:maintenance-open-data', () => shell.openPath(app.getPath('userData')));
-  ipcMain.handle('jh:automations', async () => {
+  handleMain('jh:maintenance-open-data', () => shell.openPath(app.getPath('userData')));
+  handleMain('jh:automations', async () => {
     if (!automationStore) throw new Error('自动任务调度尚未启动。');
     return automationStore.list();
   });
-  ipcMain.handle('jh:automation-create', async (_, input = {}) => {
+  handleMain('jh:automation-create', async (_, input = {}) => {
     if (!automationStore) throw new Error('自动任务调度尚未启动。');
     const project = settings().projects.find(item => item.id === input.projectId);
     if (!project) throw new Error('找不到自动任务项目。');
@@ -585,96 +609,96 @@ function register() {
       throw error;
     }
   });
-  ipcMain.handle('jh:automation-update', (_, id, patch = {}) => {
+  handleMain('jh:automation-update', (_, id, patch = {}) => {
     if (!automationStore) throw new Error('自动任务调度尚未启动。');
     return automationStore.update(id, patch);
   });
-  ipcMain.handle('jh:automation-remove', (_, id) => {
+  handleMain('jh:automation-remove', (_, id) => {
     if (!automationStore) throw new Error('自动任务调度尚未启动。');
     return automationStore.remove(id);
   });
-  ipcMain.handle('jh:automation-run', async (_, id) => {
+  handleMain('jh:automation-run', async (_, id) => {
     if (!automationStore) throw new Error('自动任务调度尚未启动。');
     const run = await automationStore.runNow(id);
     await launchAutomationRun(run);
     return run;
   });
-  ipcMain.handle('jh:automation-retry', async (_, runId) => {
+  handleMain('jh:automation-retry', async (_, runId) => {
     if (!automationStore) throw new Error('自动任务调度尚未启动。');
     const run = await automationStore.retry(runId);
     await launchAutomationRun(run);
     return run;
   });
-  ipcMain.handle('jh:automation-cancel', async (_, runId) => {
+  handleMain('jh:automation-cancel', async (_, runId) => {
     if (!automationStore) throw new Error('自动任务调度尚未启动。');
     await call('stop', { runId });
     activeRuns.delete(runId);
     return automationStore.finish(runId, 'cancelled');
   });
-  ipcMain.handle('jh:project', async () => {
+  handleMain('jh:project', async () => {
     const result = await dialog.showOpenDialog(win, { title: '打开项目', properties: ['openDirectory'] });
     if (result.canceled) return null;
     const directory = result.filePaths[0];
     return changeSettings(state => findProject(state, directory)
       || addProject(state, directory, legacyProject(dataDirectory, directory)));
   });
-  ipcMain.handle('jh:project-open-directory', async (_, projectId) => {
+  handleMain('jh:project-open-directory', async (_, projectId) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) throw new Error('找不到项目。');
     const error = await shell.openPath(project.directory);
     if (error) throw new Error('无法打开项目目录：' + error);
     return true;
   });
-  ipcMain.handle('jh:session', (_, projectId, preferredId) => openBlankSession(projectId, preferredId));
+  handleMain('jh:session', (_, projectId, preferredId) => openBlankSession(projectId, preferredId));
   for (const [channel, method] of [
     ['background-processes', 'listBackgroundProcesses'],
     ['background-output', 'readBackgroundProcess'],
     ['background-stop', 'stopBackgroundProcess']
   ]) {
-    ipcMain.handle('jh:' + channel, (_, projectId, processId) => {
+    handleMain('jh:' + channel, (_, projectId, processId) => {
       if (!settings().projects.some(project => project.id === projectId)) throw new Error('找不到项目。');
       return call(method, { projectId, processId });
     });
   }
-  ipcMain.handle('jh:history', (_, project, session) => call('history', context(project, session)));
-  ipcMain.handle('jh:context', (_, project, session) => call('context', context(project, session)));
-  ipcMain.handle('jh:checkpoints', (_, projectId, sessionId = '') => {
+  handleMain('jh:history', (_, project, session) => call('history', context(project, session)));
+  handleMain('jh:context', (_, project, session) => call('context', context(project, session)));
+  handleMain('jh:checkpoints', (_, projectId, sessionId = '') => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) throw new Error('找不到项目。');
     return call('checkpoints', { projectId, projectPath: project.directory, sessionId });
   });
-  ipcMain.handle('jh:checkpoint', (_, projectId, checkpointId) => {
+  handleMain('jh:checkpoint', (_, projectId, checkpointId) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) throw new Error('找不到项目。');
     return call('checkpoint', { projectId, projectPath: project.directory, checkpointId });
   });
-  ipcMain.handle('jh:restore-checkpoint', (_, projectId, checkpointId) => {
+  handleMain('jh:restore-checkpoint', (_, projectId, checkpointId) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) throw new Error('找不到项目。');
     return call('restoreCheckpoint', { projectId, projectPath: project.directory, checkpointId });
   });
-  ipcMain.handle('jh:preview-change-set', (_, projectId, sessionId, runId) =>
+  handleMain('jh:preview-change-set', (_, projectId, sessionId, runId) =>
     call('previewChangeSet', { ...context(projectId, sessionId), runId }));
-  ipcMain.handle('jh:restore-change-set', (_, projectId, sessionId, runId) =>
+  handleMain('jh:restore-change-set', (_, projectId, sessionId, runId) =>
     call('restoreChangeSet', { ...context(projectId, sessionId), runId }));
-  ipcMain.handle('jh:change-sets', (_, projectId, sessionId, runId) =>
+  handleMain('jh:change-sets', (_, projectId, sessionId, runId) =>
     call('changeSets', { ...context(projectId, sessionId), runId }));
-  ipcMain.handle('jh:report', (_, projectId, sessionId) =>
+  handleMain('jh:report', (_, projectId, sessionId) =>
     call('taskReport', context(projectId, sessionId)));
-  ipcMain.handle('jh:rerun-command', (_, projectId, sessionId, runId, commandId) =>
+  handleMain('jh:rerun-command', (_, projectId, sessionId, runId, commandId) =>
     call('rerunCommand', { ...context(projectId, sessionId), runId, commandId }));
-  ipcMain.handle('jh:verify-criterion', (_, projectId, sessionId, runId, criterionId, commandId, jsonSchema, expectedExitCode = 0) => {
+  handleMain('jh:verify-criterion', (_, projectId, sessionId, runId, criterionId, commandId, jsonSchema, expectedExitCode = 0) => {
     const evidence = { ...context(projectId, sessionId), runId, criterionId, commandId };
     return jsonSchema == null
       ? call('verifyCriterion', { ...evidence, expectedExitCode })
       : call('verifyJsonCriterion', { ...evidence, jsonSchema });
   });
-  ipcMain.handle('jh:open-command-log', async (_, projectId, sessionId, runId, commandId) => {
+  handleMain('jh:open-command-log', async (_, projectId, sessionId, runId, commandId) => {
     const file = await call('commandLog', { ...context(projectId, sessionId), runId, commandId });
     const error = await shell.openPath(file);
     if (error) throw new Error('无法打开命令日志：' + error);
   });
-  ipcMain.handle('jh:open-artifact', async (_, projectId, sessionId, artifactId) => {
+  handleMain('jh:open-artifact', async (_, projectId, sessionId, artifactId) => {
     const selected = context(projectId, sessionId);
     const artifact = await call('taskArtifact', { ...selected, artifactId });
     if (!existsSync(artifact.filePath)) throw new Error('交付物文件已被移动或删除。');
@@ -682,7 +706,7 @@ function register() {
     if (error) throw new Error('无法打开交付物：' + error);
     return true;
   });
-  ipcMain.handle('jh:export-session', async (_, projectId, sessionId, format, title) => {
+  handleMain('jh:export-session', async (_, projectId, sessionId, format, title) => {
     const selected = context(projectId, sessionId);
     if (!['markdown', 'json'].includes(format)) throw new Error('不支持的导出格式。');
     const exported = await call('exportSession', {
@@ -706,7 +730,7 @@ function register() {
       events: exported.events
     };
   });
-  ipcMain.handle('jh:fork-session', async (_, projectId, sessionId, messageId) => {
+  handleMain('jh:fork-session', async (_, projectId, sessionId, messageId) => {
     const selected = context(projectId, sessionId);
     const project = settings().projects.find(item => item.id === projectId);
     const source = project.sessions.find(item => item.id === sessionId);
@@ -725,7 +749,7 @@ function register() {
     changeProject(projectId, current => current.sessions.unshift(branch));
     return branch;
   });
-  ipcMain.handle('jh:attachment', async (_, projectId, kind) => {
+  handleMain('jh:attachment', async (_, projectId, kind) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project || !['file', 'folder', 'image'].includes(kind)) throw new Error('请选择项目和附件类型。');
     const result = await dialog.showOpenDialog(win, {
@@ -746,17 +770,17 @@ function register() {
       return { id, label: label(part), ...part };
     });
   });
-  ipcMain.handle('jh:project-parts', async (_, projectId) => {
+  handleMain('jh:project-parts', async (_, projectId) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) return [];
     return (await projectParts(project.directory)).map(({ text, ...part }) => ({ ...part, label: label(part) }));
   });
-  ipcMain.handle('jh:project-files', async (_, projectId) => {
+  handleMain('jh:project-files', async (_, projectId) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) return [];
     return call('listProjectFiles', { projectPath: project.directory, limit: 2000 });
   });
-  ipcMain.handle('jh:paste-image', async (_, projectId, payload = {}) => {
+  handleMain('jh:paste-image', async (_, projectId, payload = {}) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) throw new Error('请先打开项目。');
     const mime = String(payload.mime || '').toLowerCase();
@@ -783,8 +807,8 @@ function register() {
     attachments.set(id, { projectId, ...item });
     return { id, label: label(item), name, kind: 'image' };
   });
-  ipcMain.handle('jh:external-plugins', (_, projectId) => call('listExternalPlugins', { projectId }));
-  ipcMain.handle('jh:install-external-plugin', async (_, projectId) => {
+  handleMain('jh:external-plugins', (_, projectId) => call('listExternalPlugins', { projectId }));
+  handleMain('jh:install-external-plugin', async (_, projectId) => {
     const result = await dialog.showOpenDialog(win, {
       title: projectId ? '为当前项目安装工具插件' : '为所有项目安装工具插件',
       properties: ['openDirectory']
@@ -792,9 +816,9 @@ function register() {
     if (result.canceled || !result.filePaths[0]) return null;
     return call('installExternalPlugin', { directory: result.filePaths[0], projectId });
   });
-  ipcMain.handle('jh:set-external-plugin', (_, pluginId, enabled, projectId) =>
+  handleMain('jh:set-external-plugin', (_, pluginId, enabled, projectId) =>
     call('setExternalPluginEnabled', { pluginId, projectId, enabled: enabled === true }));
-  ipcMain.handle('jh:upgrade-external-plugin', async (_, pluginId, projectId) => {
+  handleMain('jh:upgrade-external-plugin', async (_, pluginId, projectId) => {
     const change = await call('previewPluginUpgrade', { pluginId, projectId });
     const scope = projectId ? '当前项目' : '所有项目';
     if (change.fromDigest === change.toDigest) {
@@ -811,26 +835,24 @@ function register() {
     if (answer.response === 1) await call('upgradeExternalPlugin', { pluginId, projectId,
       fromDigest: change.fromDigest, toDigest: change.toDigest });
   });
-  ipcMain.handle('jh:uninstall-external-plugin', (_, pluginId, projectId) =>
+  handleMain('jh:uninstall-external-plugin', (_, pluginId, projectId) =>
     call('uninstallExternalPlugin', { pluginId, projectId }));
-  ipcMain.handle('jh:mcp-servers', (_, projectId) =>
+  handleMain('jh:mcp-servers', (_, projectId) =>
     call('listMcpServers', projectId ? { projectId } : {}));
-  ipcMain.handle('jh:save-mcp-server', (_, server, projectId) =>
-    call('saveMcpServer', projectId ? { server, projectId } : { server }));
-  ipcMain.handle('jh:set-mcp-server', (_, serverId, enabled, projectId) =>
-    call('setMcpServerEnabled', projectId
-      ? { serverId, enabled: enabled === true, projectId }
-      : { serverId, enabled: enabled === true }));
-  ipcMain.handle('jh:test-mcp-server', (_, serverId, projectId) =>
+  const mcpActions = createMcpActions(call, options => dialog.showMessageBox(win, options));
+  handleMain('jh:save-mcp-server', (_, server, projectId) => mcpActions.save(server, projectId));
+  handleMain('jh:set-mcp-server', (_, serverId, enabled, projectId) =>
+    mcpActions.setEnabled(serverId, enabled, projectId));
+  handleMain('jh:test-mcp-server', (_, serverId, projectId) =>
     call('testMcpServer', projectId ? { serverId, projectId } : { serverId }));
-  ipcMain.handle('jh:remove-mcp-server', (_, serverId, projectId) =>
+  handleMain('jh:remove-mcp-server', (_, serverId, projectId) =>
     call('removeMcpServer', projectId ? { serverId, projectId } : { serverId }));
-  ipcMain.handle('jh:test-model', (_, input) => {
+  handleMain('jh:test-model', (_, input) => {
     const model = modelInput(input);
     const effort = resolveEffort(model, input.testEffort);
     return call('testModel', { ...model, effort, serviceTier: input.testFast ? model.fastTier : '' });
   });
-  ipcMain.handle('jh:save-model', (_, input) => {
+  handleMain('jh:save-model', (_, input) => {
     const { key, ...model } = modelInput(input);
     if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows 凭证保护不可用。');
     const savedModelId = changeSettings(state => {
@@ -850,7 +872,7 @@ function register() {
     });
     return { ...publicSettings(), savedModelId };
   });
-  ipcMain.handle('jh:chat', async (_, projectId, sessionId, message, runId, options = {}) => {
+  handleMain('jh:chat', async (_, projectId, sessionId, message, runId, options = {}) => {
     const selected = context(projectId, sessionId);
     const { model, effort, fast } = conversationModel(options);
     const permission = ['ask', 'assist', 'plan', 'full', 'durable', 'create'].includes(options.permission) ? options.permission : 'assist';
@@ -887,21 +909,21 @@ function register() {
       throw error;
     }
   });
-  ipcMain.handle('jh:task', (_, projectId, sessionId) => call('task', context(projectId, sessionId)));
-  ipcMain.handle('jh:tasks', () => call('tasks', { sessions: taskSessions() }));
-  ipcMain.handle('jh:change-permission', async (_, projectId, sessionId, runId, permission) => {
+  handleMain('jh:task', (_, projectId, sessionId) => call('task', context(projectId, sessionId)));
+  handleMain('jh:tasks', () => call('tasks', { sessions: taskSessions() }));
+  handleMain('jh:change-permission', async (_, projectId, sessionId, runId, permission) => {
     const selected = context(projectId, sessionId);
     const applied = await call('changePermission', { ...selected, runId, permission });
     if (applied) changeSession(projectId, sessionId, session => { session.permission = permission; });
     return applied;
   });
-  ipcMain.handle('jh:steer', (_, runId, message) => {
+  handleMain('jh:steer', (_, runId, message) => {
     if (typeof message !== 'string' || !message.trim() || message.length > 16000) {
       throw new Error('补充指令需要在 16,000 字符以内。');
     }
     return call('steer', { runId, message });
   });
-  ipcMain.handle('jh:queue-task', async (_, projectId, sessionId, message, runId, options = {}) => {
+  handleMain('jh:queue-task', async (_, projectId, sessionId, message, runId, options = {}) => {
     const selected = context(projectId, sessionId);
     const { model, effort, fast } = conversationModel(options);
     if (typeof message !== 'string' || !message.trim() || message.length > 16000) {
@@ -922,7 +944,7 @@ function register() {
       throw error;
     }
   });
-  ipcMain.handle('jh:resume-task', async (_, projectId, sessionId, turnId, runId, answers = {}, options = {}) => {
+  handleMain('jh:resume-task', async (_, projectId, sessionId, turnId, runId, answers = {}, options = {}) => {
     const selected = context(projectId, sessionId);
     if (!answers || typeof answers !== 'object' || Array.isArray(answers)
       || Object.values(answers).some(answer => typeof answer !== 'boolean')) {
@@ -941,7 +963,7 @@ function register() {
       throw error;
     }
   });
-  ipcMain.handle('jh:reconcile-task', async (_, projectId, sessionId, turnId, runId,
+  handleMain('jh:reconcile-task', async (_, projectId, sessionId, turnId, runId,
     answers = {}, outcomes = {}, options = {}) => {
     const selected = context(projectId, sessionId);
     if (!answers || typeof answers !== 'object' || Array.isArray(answers)
@@ -965,23 +987,23 @@ function register() {
       throw error;
     }
   });
-  ipcMain.handle('jh:cancel-task', (_, projectId, sessionId, turnId) =>
+  handleMain('jh:cancel-task', (_, projectId, sessionId, turnId) =>
     call('cancelTask', { ...context(projectId, sessionId), turnId }));
-  ipcMain.handle('jh:stop-subagent', (_, projectId, sessionId, runId, subagentId) => {
+  handleMain('jh:stop-subagent', (_, projectId, sessionId, runId, subagentId) => {
     if (typeof subagentId !== 'string' || !subagentId.trim() || subagentId.length > 400) {
       throw new Error('子代理标识无效。');
     }
     return call('stopSubagent', { ...context(projectId, sessionId), runId: runId || '', subagentId });
   });
-  ipcMain.handle('jh:stop', (_, runId) => call('stop', { runId }));
-  ipcMain.handle('jh:approve', (_, runId, approvalId, allow) =>
+  handleMain('jh:stop', (_, runId) => call('stop', { runId }));
+  handleMain('jh:approve', (_, runId, approvalId, allow) =>
     call('approve', { runId, approvalId, allow: allow === true }));
-  ipcMain.handle('jh:list-interrupted-approvals', async (_, projectId) => {
+  handleMain('jh:list-interrupted-approvals', async (_, projectId) => {
     if (!settings().projects.some(item => item.id === projectId)) throw new Error('找不到项目。');
     const approvals = await call('approvals', { projectId });
     return approvals.filter(item => item.status === 'INTERRUPTED');
   });
-  ipcMain.handle('jh:dismiss-interrupted-approval', (_, projectId, approvalId) => {
+  handleMain('jh:dismiss-interrupted-approval', (_, projectId, approvalId) => {
     if (!settings().projects.some(item => item.id === projectId)) throw new Error('找不到项目。');
     return call('dismissApproval', { projectId, approvalId });
   });
@@ -1462,5 +1484,9 @@ app.on('before-quit', event => {
   // reply to settle so a normal window close never leaves a two minute lease behind.
   child.stdin.end();
   const timer = setTimeout(() => { child.kill(); app.quit(); }, 5000);
-  child.once('exit', () => { clearTimeout(timer); app.quit(); });
+  child.once('close', async () => {
+    await backendLogFlushed;
+    clearTimeout(timer);
+    app.quit();
+  });
 });

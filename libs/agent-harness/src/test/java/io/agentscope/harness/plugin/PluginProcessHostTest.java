@@ -16,6 +16,7 @@
 package io.agentscope.harness.plugin;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -76,6 +77,32 @@ class PluginProcessHostTest {
 
             assertTrue(error.getMessage().contains("expected failure"));
             assertTrue(host.isAlive(), host.diagnostics());
+        }
+    }
+
+    @Test
+    void forciblyTerminatesChildProcessAfterRequestTimeout() throws Exception {
+        PluginProcessSpec spec =
+                new PluginProcessSpec(
+                        javaExecutable(),
+                        List.of(
+                                "-cp",
+                                System.getProperty("java.class.path"),
+                                PluginProcessFixture.class.getName()),
+                        Path.of("").toAbsolutePath(),
+                        Map.of(),
+                        Duration.ofSeconds(5),
+                        Duration.ofMillis(300),
+                        Duration.ofSeconds(1));
+
+        try (PluginProcessHost host = PluginProcessHost.start(spec)) {
+            var error =
+                    assertThrows(
+                            PluginProcessException.class,
+                            () -> host.request("hang", Map.of()));
+
+            assertTrue(error.getMessage().contains("timed out"));
+            assertFalse(host.isAlive(), "timed-out plugin host must be closed and not reused");
         }
     }
 

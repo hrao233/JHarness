@@ -118,7 +118,12 @@ test('live narrow panel, bare host omnibox, movable window with toolbar, fullscr
     await until(() => app.evaluate("!!document.querySelector('.project-name')"), 'project missing');
     moveWindow(child.pid, await app.evaluate('document.title'), 60, 50, 940, 680);
     await until(() => app.evaluate('innerWidth < 1140'), 'window did not narrow');
-    await app.evaluate("document.querySelector('.project-name').click()");
+    await app.evaluate(`(() => {
+      const button = Array.from(document.querySelectorAll('.project-name'))
+        .find(element => element.title === ${JSON.stringify(profile)});
+      if (!button) throw new Error('fixture project missing');
+      button.click();
+    })()`);
     await app.evaluate("document.querySelector('button[aria-label=内置浏览器]').click()");
     const state = () => app.evaluate('window.jharness.browserState(' + JSON.stringify(project) + ').then(({visible,detached,fullscreen,url}) => ({visible,detached,fullscreen,url}))');
     await until(async () => (await state()).visible, 'narrow window shows a still preview instead of a live webpage');

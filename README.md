@@ -10,6 +10,8 @@ Windows 本地项目助手。桌面窗口由 Electron 和 React 提供，Java �
 
 打开本机项目目录，发送「读一下 README，解释项目结构」。点击工具记录查看参数与结果。关闭窗口后再次打开，可以从侧栏打开已保存的会话。聊天时，用户输入和 Agent 读取的相关文本会发送给配置的模型服务。
 
+首次启动会自动创建并选中「默认工作区」，目录位于应用数据目录的 `default-workspace`，无需先选择文件夹即可直接对话、使用内置浏览器、附件、记忆、自动任务和文件/命令工具；工具权限与路径沙箱仍严格限制在该目录内。默认工作区固定显示在侧栏「项目」列表第一位，之后打开的本机项目排在其后。升级应用或从其他机器恢复备份时，启动过程会把默认工作区路径修正到当前数据目录，并保留原来的项目和会话 ID。
+
 ### 输入栏与会话
 
 - 「＋」添加 UTF-8 文本、PNG/JPEG 截图、文件夹目录清单或项目 Skill。图片需要支持视觉输入的模型。文本单项上限 64 KiB，图片单项上限 5 MiB，每条消息最多 8 项。
@@ -36,11 +38,12 @@ $env:JHARNESS_API_KEY = "..."
 $env:JHARNESS_MODEL = "..."
 $env:JHARNESS_BASE_URL = "https://api.openai.com/v1"
 npm run cli -- run "读取 README 并总结项目结构" --project D:\path\to\project --permission ask
+npm run cli -- run "整理这些临时资料" --default
 ```
 
-CLI 和桌面共用 `settings.json`，并发登记会话时保留每次写入。首次打开旧 CLI 项目时会沿用已登记的项目和会话 ID。`doctor` 在临时目录启动 Java 后端并检查 ping 回复，诊断不会创建项目或会话。Windows 包内提供 `release/win-unpacked/jharness-cli.cmd`。支持 `--json` NDJSON 事件、`ask/assist/full/durable` 审批模式和 `doctor` 诊断。
+CLI 和桌面共用 `settings.json`，并发登记会话时保留每次写入。首次打开旧 CLI 项目时会沿用已登记的项目和会话 ID。`--default` 直接使用桌面端的默认工作区（与 `--project` 互斥），共享同一项目 ID、会话列表、记忆和自动任务状态；`doctor --default` 只做诊断，不会写入 `settings.json`。`doctor` 在临时目录启动 Java 后端并检查 ping 回复，诊断不会创建项目或会话。Windows 包内提供 `release/win-unpacked/jharness-cli.cmd`。支持 `--json` NDJSON 事件、`ask/assist/full/durable` 审批模式和 `doctor` 诊断。
 
-左侧「数据与运维」显示本地项目、会话、文件和数据量，可打开数据目录、创建完整备份、预检备份并恢复。备份包含桌面设置和全部项目 workspace，排除隔离工作树与可重建搜索索引；每个文件带 SHA-256，恢复前会校验并自动创建当前数据的安全快照。
+左侧「数据与运维」显示本地项目、会话、文件和数据量，可打开数据目录、创建完整备份、预检备份并恢复。备份包含桌面设置、全部项目 workspace 和默认工作区文件，排除隔离工作树与可重建搜索索引；每个文件带 SHA-256，恢复前会校验并自动创建当前数据的安全快照。
 
 左侧「自动任务」可创建固定间隔、每天定时（可指定具体星期）或执行一次的 durable 任务，每个定义拥有独立项目会话和运行记录，并可一键打开对应会话查看结果。也可以直接在对话中要求助手设定、查看、暂停、恢复或删除定时任务（`automation_list`、`automation_create`、`automation_update`、`automation_delete`，变更前会展示审批确认卡）。支持暂停、恢复、立即运行、取消和失败重跑；同一自动任务已有活动运行时不会重复触发。调度只在桌面应用运行期间生效，等待审批的任务可在任务中心继续。
 

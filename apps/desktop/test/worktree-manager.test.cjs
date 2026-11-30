@@ -13,6 +13,20 @@ async function git(cwd, args) {
   return (await execute('git', args, { cwd, windowsHide: true, encoding: 'utf8' })).stdout;
 }
 
+test('reports a non-git project directory without crashing', async () => {
+  const temporary = await mkdtemp(path.join(tmpdir(), 'jharness-worktree-plain-'));
+  const project = path.join(temporary, 'plain-project');
+  await mkdir(project);
+  try {
+    const manager = createManager(path.join(temporary, 'worktrees'));
+    await assert.rejects(manager.source(project), /当前目录不是 Git 仓库/);
+    await assert.rejects(manager.create({ projectRoot: project }), /当前目录不是 Git 仓库/);
+    await assert.rejects(manager.list(project), /当前目录不是 Git 仓库/);
+  } finally {
+    await rm(temporary, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 test('creates, inspects and safely removes isolated git worktrees', { timeout: 30000 }, async () => {
   const temporary = await mkdtemp(path.join(tmpdir(), 'jharness-worktree-'));
   const repository = path.join(temporary, 'repository');

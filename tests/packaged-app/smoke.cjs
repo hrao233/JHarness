@@ -39,6 +39,18 @@ async function main() {
     assert.match(smoke.taskCenter, /任务中心/);
     assert.match(smoke.taskCenter, /没有运行中或等待处理的任务/);
     assert.match(smoke.plugins, /尚未显式安装外部工具插件/);
+    assert.equal(smoke.header, '默认工作区');
+    assert.equal(smoke.composerReady, true);
+    assert.equal(smoke.projects.length, 1);
+    assert.deepEqual(smoke.projects[0], {
+      name: '默认工作区',
+      directory: path.join(emptyData, 'default-workspace'),
+      isDefault: true
+    });
+    assert.match(smoke.text, /默认工作区已就绪/);
+    assert.equal((await stat(path.join(emptyData, 'default-workspace'))).isDirectory(), true);
+    const emptySettings = JSON.parse(await readFile(path.join(emptyData, 'settings.json'), 'utf8'));
+    assert.equal(emptySettings.projects[0].isDefault, true);
     await verifyInterruptedApproval(path.join(data, 'approval'));
     await verifyRecoverableTask(path.join(data, 'task'));
     await verifyDesktopConversation(path.join(data, 'conversation'));
@@ -87,6 +99,7 @@ async function verifyInterruptedApproval(data) {
   }));
 
   const smoke = await run(data, 'approval');
+  assert.equal(smoke.project, 'Smoke project');
   assert.match(smoke.heading, /中断的审批/);
   assert.ok(smoke.text.includes(record.path), smoke.text);
   assert.match(smoke.text, /等待批准时中断/);
@@ -100,6 +113,10 @@ async function verifyInterruptedApproval(data) {
   assert.match(smoke.checkpoints, /当前会话还没有文件检查点/);
   const records = JSON.parse(await readFile(approvalsFile, 'utf8'));
   assert.deepEqual(records, [{ ...record, status: 'DISMISSED', interruptedFrom: 'PENDING' }]);
+  const settingsAfter = JSON.parse(await readFile(path.join(data, 'settings.json'), 'utf8'));
+  assert.equal(settingsAfter.projects[0].isDefault, true);
+  assert.equal(settingsAfter.projects[0].name, '默认工作区');
+  assert.equal(settingsAfter.projects[1].id, projectId);
   await assert.rejects(stat(path.join(directory, record.path)), { code: 'ENOENT' });
 }
 
@@ -158,6 +175,7 @@ async function verifyRecoverableTask(data) {
         sessions: [{ id: sessionId, title: 'Recoverable task' }] }]
     }));
     const smoke = await run(data, 'task');
+    assert.equal(smoke.project, 'Task project');
     assert.match(smoke.task, /任务等待审批/);
     assert.match(smoke.task, /Recovery\.txt/);
     assert.match(smoke.task, /批准/);
@@ -177,6 +195,7 @@ async function verifyDesktopConversation(data) {
     projects: [{ id: randomUUID(), name: 'Conversation smoke project', directory, sessions: [] }]
   }));
   const fixture = {
+    projectName: 'Conversation smoke project',
     model: 'desktop-smoke-fixture',
     key: 'fixture-key',
     prompt: '创建一个需要我批准的文件',
@@ -255,7 +274,8 @@ async function verifyDesktopConversation(data) {
     assert.deepEqual(stages, ['connection', 'preview', 'approved']);
     assert.equal(await readFile(target, 'utf8'), fixture.content);
     const reopened = await run(data, 'reopen', { fixture });
-    const expected = { prompt: fixture.prompt, reply: fixture.reply, session: fixture.prompt, url: live.url };
+    const expected = { prompt: fixture.prompt, reply: fixture.reply, session: fixture.prompt,
+      project: fixture.projectName, url: live.url };
     assert.deepEqual(live, expected);
     assert.deepEqual(reopened, expected);
     assert.deepEqual(stages, ['connection', 'preview', 'approved']);

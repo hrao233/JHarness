@@ -5,6 +5,7 @@
   "private": true,
   "main": "apps/desktop/electron/main.cjs",
   "scripts": {
+    "build": "npm run build:ui",
     "build:ui": "vite build --config apps/ui/vite.config.mjs",
     "cli": "node apps/cli/jharness-cli.cjs",
     "start": "electron .",

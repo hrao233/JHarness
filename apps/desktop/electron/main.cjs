@@ -9,7 +9,8 @@ const { importAttachment, projectParts, label } = require('./context-parts.cjs')
 const { createManager } = require('./worktree-manager.cjs');
 const maintenance = require('./data-maintenance.cjs');
 const { createStore: createAutomationStore } = require('./automation-store.cjs');
-const { readSettings, updateSettings, findProject, legacyProject, addProject } = require(
+const { readSettings, updateSettings, findProject, legacyProject, addProject,
+  ensureDefaultWorkspace, insertProject } = require(
   app.isPackaged ? '../shared/settings-store.cjs' : '../../shared/settings-store.cjs');
 const git = promisify(execFile);
 
@@ -439,7 +440,11 @@ function register() {
     } catch (error) {
       if (error.code === 'ENOENT') throw new Error('找不到 Git，请确认 Git 已安装且项目可访问。');
       if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('项目差异超过 1 MiB。');
-      if (error.stderr?.includes('not a git repository')) throw new Error('当前目录没有 Git 仓库。');
+      if (error.stderr?.includes('not a git repository')) {
+        throw new Error(project.isDefault
+          ? '默认工作区不是 Git 仓库，无法进行代码审查。请先在侧栏打开一个 Git 项目。'
+          : '当前目录不是 Git 仓库，无法进行代码审查。');
+      }
       throw new Error('无法读取当前项目的 Git 状态。');
     }
   }
@@ -458,6 +463,11 @@ function register() {
     const created = await managedWorktrees().create({
       projectRoot: parent.directory,
       label: typeof requestedName === 'string' ? requestedName : ''
+    }).catch(error => {
+      if (parent.isDefault && /不是 Git 仓库|Git 仓库根目录/.test(error.message)) {
+        throw new Error('默认工作区不是 Git 仓库，无法创建隔离工作树。请先在侧栏打开一个 Git 项目。');
+      }
+      throw error;
     });
     const project = {
       id: randomUUID(),
@@ -471,7 +481,7 @@ function register() {
       }
     };
     try {
-      changeSettings(state => state.projects.unshift(project));
+      changeSettings(state => insertProject(state, project));
     } catch (error) {
       await managedWorktrees().remove(created, { force: true }).catch(() => {});
       throw error;
@@ -481,9 +491,16 @@ function register() {
   ipcMain.handle('jh:worktree-status', async (_, projectId) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) throw new Error('找不到项目。');
-    return project.worktree
-      ? managedWorktrees().status(project.worktree)
-      : managedWorktrees().source(project.directory);
+    try {
+      return project.worktree
+        ? await managedWorktrees().status(project.worktree)
+        : await managedWorktrees().source(project.directory);
+    } catch (error) {
+      if (project.isDefault && /不是 Git 仓库|Git 仓库根目录/.test(error.message)) {
+        throw new Error('默认工作区不是 Git 仓库，无法使用隔离工作树。请先在侧栏打开一个 Git 项目。');
+      }
+      throw error;
+    }
   });
   ipcMain.handle('jh:worktree-review', async (_, projectId) => {
     const project = settings().projects.find(item => item.id === projectId);
@@ -600,6 +617,13 @@ function register() {
     const directory = result.filePaths[0];
     return changeSettings(state => findProject(state, directory)
       || addProject(state, directory, legacyProject(dataDirectory, directory)));
+  });
+  ipcMain.handle('jh:project-open-directory', async (_, projectId) => {
+    const project = settings().projects.find(item => item.id === projectId);
+    if (!project) throw new Error('找不到项目。');
+    const error = await shell.openPath(project.directory);
+    if (error) throw new Error('无法打开项目目录：' + error);
+    return true;
   });
   ipcMain.handle('jh:session', (_, projectId, preferredId) => openBlankSession(projectId, preferredId));
   for (const [channel, method] of [
@@ -1042,7 +1066,10 @@ async function smokeInterruptedApproval() {
   const pane = await waitFor(() => document.querySelector('dialog.nav-browser input[aria-label="网页地址"]'),
     'Browser address bar did not render');
   result.browser = pane.getAttribute('aria-label');
-  const projectId = (await window.jharness.state()).projects[0].id;
+  const state = await window.jharness.state();
+  const project = state.projects.find(item => !item.isDefault) || state.projects[0];
+  result.project = project?.name || '';
+  const projectId = project.id;
   async function waitVisibility(expected) {
     for (let i = 0; i < 80; i++) {
       if ((await window.jharness.browserState(projectId)).visible === expected) return;
@@ -1090,6 +1117,13 @@ async function smokeTaskCenter() {
     text: document.body.innerText,
     taskCenter: dialog.innerText,
     plugins: pluginDialog.innerText,
+    header: document.querySelector('.crumb > span')?.innerText || '',
+    projects: Array.from(document.querySelectorAll('.project')).map(row => {
+      const name = row.querySelector('.project-name');
+      return { name: name?.innerText.trim() || '', directory: name?.title || '',
+        isDefault: name?.classList.contains('default') === true };
+    }),
+    composerReady: !document.querySelector('.composer textarea')?.disabled,
     url: location.href
   };
 }
@@ -1114,6 +1148,7 @@ async function smokeRecoverableTask() {
     title: document.title,
     text: document.body.innerText,
     task: task.innerText,
+    project: document.querySelector('.crumb > span')?.innerText || '',
     url: location.href
   };
 }
@@ -1144,6 +1179,11 @@ async function smokeConversationStage(stage, fixture) {
     .find(message => message.innerText.trim() === text);
   const approval = () => Array.from(document.querySelectorAll('.approvals .approval-card'))
     .find(card => card.querySelector('code')?.innerText === fixture.file);
+  async function fixtureProject() {
+    const projects = (await window.jharness.state()).projects;
+    return projects.find(item => item.name === fixture.projectName)
+      || projects.find(item => !item.isDefault) || projects[0];
+  }
 
   if (stage === 'send') {
     const settingsButton = await waitFor(
@@ -1163,8 +1203,11 @@ async function smokeConversationStage(stage, fixture) {
     button(dialog, '保存').click();
     await waitFor(() => !dialog.isConnected, 'Model settings did not save');
 
+    const fixtureEntry = await waitFor(fixtureProject, 'Fixture project is missing from the desktop state');
     const project = await waitFor(
-      () => document.querySelector('.project-name'), 'Project picker did not load the fixture project');
+      () => Array.from(document.querySelectorAll('.project-name'))
+        .find(element => element.title === fixtureEntry.directory),
+      'Project picker did not load the fixture project');
     project.click();
     const permission = await waitFor(
       () => document.querySelector('.permission-button'), 'Permission picker missing');
@@ -1200,7 +1243,7 @@ async function smokeConversationStage(stage, fixture) {
       link.click();
       const browserDialog = await waitFor(() => document.querySelector('dialog.nav-browser[open]'),
         'Clicking conversation link did not open built-in browser');
-      const projectId = (await window.jharness.state()).projects[0].id;
+      const projectId = (await fixtureProject()).id;
       await waitFor(async () => {
         const state = await window.jharness.browserState(projectId);
         return state.url === fixture.paperUrl && state.title === 'Paper Inspiration';
@@ -1218,20 +1261,24 @@ async function smokeConversationStage(stage, fixture) {
     .find(session => session.innerText.trim() === fixture.prompt),
     'The completed conversation did not appear under recent sessions');
   const result = { prompt: document.querySelector('.user-msg').innerText, reply: reply(fixture.reply).innerText.trim(),
-    session: saved.innerText.trim(), url: location.href };
+    session: saved.innerText.trim(), project: (await fixtureProject()).name, url: location.href };
   if (stage === 'reopen') {
     button(document.querySelector('.view-switch'), '项目').click();
-    const add = await waitFor(() => document.querySelector('.project-add'), 'Missing project new chat button');
+    const fixtureEntry = await fixtureProject();
+    const fixtureRow = () => Array.from(document.querySelectorAll('.project'))
+      .find(element => element.querySelector('.project-name')?.title === fixtureEntry.directory);
+    await waitFor(() => fixtureRow()?.querySelector('.project-add'),
+      'Missing project new chat button');
     const newChat = document.querySelector('.new-chat');
     function burst() {
       newChat.focus();
       for (let i = 0; i < 5; i++) {
         newChat.click();
-        add.click();
+        fixtureRow()?.querySelector('.project-add')?.click();
         window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyN', ctrlKey: true }));
       }
     }
-    const project = (await window.jharness.state()).projects[0];
+    const project = await fixtureProject();
     const input = document.querySelector('.composer textarea');
     burst();
     await waitFor(() => document.activeElement === input && !document.querySelector('.user-msg'),
@@ -1239,7 +1286,8 @@ async function smokeConversationStage(stage, fixture) {
     setValue(input, HTMLTextAreaElement.prototype, '尚未发送的草稿');
     burst();
     await waitFor(() => document.activeElement === input, 'Repeated new chat did not return to composer');
-    const sessions = (await window.jharness.state()).projects[0].sessions;
+    const sessions = (await window.jharness.state()).projects
+      .find(item => item.id === project.id).sessions;
     if (sessions.length !== 2 || input.value !== '尚未发送的草稿') throw new Error('Duplicate blank or lost draft');
     const ids = await Promise.all(Array.from({ length: 8 }, () => window.jharness.newSession(project.id)));
     if (ids.some(session => session.id !== sessions[0].id)) throw new Error('Concurrent blank reuse failed');
@@ -1286,6 +1334,7 @@ else {
     mkdirSync(directory, { recursive: true });
     dataDirectory = directory;
     changeSettings(state => {
+      ensureDefaultWorkspace(state, directory);
       if (!Array.isArray(state.models)) {
         const legacy = state.model?.encryptedKey ? { id: randomUUID(), ...state.model } : null;
         state.models = legacy ? [legacy] : [];

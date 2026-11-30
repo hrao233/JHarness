@@ -57,6 +57,8 @@ button:disabled{cursor:default;opacity:.48}
 .docked pre { max-width:100%; overflow:auto }
 .project{margin-bottom:12px}
 .project-name{font-weight:650}
+.project-name.default{color:#2f54b7}
+.project-name.default:hover{background:#e3ebff}
 .project-row{display:flex;align-items:center;gap:2px}
 .project-name{min-width:0;padding-left:5px}
 .project-toggle,.project-add{flex:none;width:27px;height:28px;border-radius:7px;display:grid;place-items:center}
@@ -72,6 +74,7 @@ main{min-width:0;min-height:0;display:grid;grid-template-rows:54px minmax(0,1fr)
 header{padding:0 23px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);gap:18px}
 .crumb{min-width:0;display:flex;align-items:center;gap:8px;color:var(--muted)}
 .crumb strong{color:#2f332f;font-weight:600}
+.crumb-open{width:24px;height:24px;color:#4563aa}
 .conversation{position:relative;min-height:0;min-width:0;display:grid;grid-template-columns:minmax(0,1fr)}
 .scroll{position:relative;min-height:0;overflow:auto;overscroll-behavior:contain}
 .timeline-wrap{position:absolute;z-index:2;left:6px;top:12px;bottom:12px;display:flex;align-items:center;pointer-events:none}

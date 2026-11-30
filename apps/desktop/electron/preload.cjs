@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('jharness', {
   openBrowser: (project, url) => ipcRenderer.invoke('jh:browser-open', project, url),
   state: () => ipcRenderer.invoke('jh:state'),
   openProject: () => ipcRenderer.invoke('jh:project'),
+  openProjectDirectory: project => ipcRenderer.invoke('jh:project-open-directory', project),
   newSession: (project, preferredId) => ipcRenderer.invoke('jh:session', project, preferredId),
   history: (project, session) => ipcRenderer.invoke('jh:history', project, session),
   context: (project, session) => ipcRenderer.invoke('jh:context', project, session),

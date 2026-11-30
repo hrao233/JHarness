@@ -2,6 +2,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 
+const DEFAULT_WORKSPACE_DIRECTORY = 'default-workspace';
+const DEFAULT_WORKSPACE_NAME = '默认工作区';
+
 function readJson(file, fallback) {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -48,21 +51,69 @@ function pathKey(directory) {
   return process.platform === 'win32' ? directory.toLowerCase() : directory;
 }
 
+function sameDirectory(left, right) {
+  return typeof left === 'string' && typeof right === 'string' && pathKey(left) === pathKey(right);
+}
+
 function findProject(settings, directory) {
-  const key = pathKey(directory);
-  return settings.projects.find(item => typeof item.directory === 'string' && pathKey(item.directory) === key);
+  return settings.projects.find(item => typeof item.directory === 'string'
+    && sameDirectory(item.directory, directory));
 }
 
 function legacyProject(data, directory) {
-  return readJson(path.join(data, 'cli-projects.json'), {}).projects?.[fs.realpathSync.native(directory).toLowerCase()];
+  let resolved = directory;
+  try { resolved = fs.realpathSync.native(directory); } catch { /* Removed projects keep their CLI identity. */ }
+  return readJson(path.join(data, 'cli-projects.json'), {}).projects?.[resolved.toLowerCase()];
+}
+
+function defaultWorkspaceDirectory(dataDirectory) {
+  return path.join(dataDirectory, DEFAULT_WORKSPACE_DIRECTORY);
+}
+
+function ensureDefaultWorkspace(settings, dataDirectory) {
+  if (!Array.isArray(settings.projects)) settings.projects = [];
+  const directory = defaultWorkspaceDirectory(dataDirectory);
+  fs.mkdirSync(directory, { recursive: true });
+  let project = settings.projects.find(item => item?.isDefault === true);
+  if (!project) {
+    // A project registered before this feature may already point at the managed
+    // directory. Upgrade it instead of adding a duplicate.
+    project = settings.projects.find(item => sameDirectory(item?.directory, directory));
+    if (project) {
+      project.isDefault = true;
+      project.name = DEFAULT_WORKSPACE_NAME;
+    }
+  }
+  if (!project) {
+    project = { id: randomUUID(), directory, name: DEFAULT_WORKSPACE_NAME,
+      isDefault: true, sessions: [] };
+    settings.projects.unshift(project);
+    return project;
+  }
+  if (!sameDirectory(project.directory, directory)) project.directory = directory;
+  if (!project.name) project.name = DEFAULT_WORKSPACE_NAME;
+  if (!Array.isArray(project.sessions)) project.sessions = [];
+  const index = settings.projects.indexOf(project);
+  if (index > 0) {
+    settings.projects.splice(index, 1);
+    settings.projects.unshift(project);
+  }
+  return project;
+}
+
+function insertProject(settings, project) {
+  if (!Array.isArray(settings.projects)) settings.projects = [];
+  // The managed default workspace always keeps the first position.
+  settings.projects.splice(settings.projects[0]?.isDefault ? 1 : 0, 0, project);
+  return project;
 }
 
 function addProject(settings, directory, legacy) {
   const project = { id: legacy?.projectId || randomUUID(), directory,
     name: path.basename(directory) || directory, sessions: [] };
   if (legacy?.sessionId) project.sessions.push({ id: legacy.sessionId, title: 'CLI 会话' });
-  settings.projects.unshift(project);
-  return project;
+  return insertProject(settings, project);
 }
 
-module.exports = { readSettings, updateSettings, findProject, legacyProject, addProject };
+module.exports = { DEFAULT_WORKSPACE_DIRECTORY, DEFAULT_WORKSPACE_NAME, readSettings, updateSettings,
+  findProject, legacyProject, defaultWorkspaceDirectory, ensureDefaultWorkspace, insertProject, addProject };

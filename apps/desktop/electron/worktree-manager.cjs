@@ -50,7 +50,7 @@ async function requireGitMarker(start) {
   try {
     await fs.stat(path.join(current, '.git'));
   } catch (error) {
-    if (error.code === 'ENOENT') throw new Error('请打开 Git 仓库根目录后再创建工作树。');
+    if (error.code === 'ENOENT') throw new Error('当前目录不是 Git 仓库，无法创建隔离工作树。请打开包含 .git 的项目根目录。');
     throw error;
   }
 }

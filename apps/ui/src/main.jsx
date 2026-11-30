@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Globe, ChevronDown, ChevronRight, CircleHelp, FolderOpen, FolderPlus, MessageSquare, Plus, X, PanelLeft, PanelRight, Settings, SquarePen, Terminal, FileText } from 'lucide-react';
+import { Globe, ChevronDown, ChevronRight, CircleHelp, FolderOpen, FolderPlus, House, MessageSquare, Plus, X, PanelLeft, PanelRight, Settings, SquarePen, Terminal, FileText } from 'lucide-react';
 import { ApprovalCard, Composer, InterruptedApprovals, TaskRecovery, effortLabels } from './Composer.jsx';
 import { Conversation } from './Conversation.jsx';
 import { Navigation, NavigationPanel, inspectorTools } from './Navigation.jsx';
@@ -15,6 +15,24 @@ const suggestions = [
   ['了解主要模块', '这个项目有哪些主要模块？'],
   ['查找启动入口', '帮我找到项目的启动入口。']
 ];
+const defaultWorkspaceSuggestions = [
+  ['临时脚本 / 数据处理', '帮我写一个处理临时数据的脚本，并说明怎么运行。'],
+  ['网页调研与资料整理', '帮我调研一个主题，并把要点整理成笔记。'],
+  ['自由问答与方案梳理', '帮我梳理一下这个方案的思路和取舍。']
+];
+
+function initialProject(state) {
+  const projects = Array.isArray(state.projects) ? state.projects : [];
+  const active = projects.flatMap(project => (project.sessions || [])
+    .filter(session => session.updatedAt)
+    .map(session => ({ project, session })))
+    .sort((a, b) => (b.session.updatedAt || 0) - (a.session.updatedAt || 0))[0];
+  if (active) return active;
+  const ordinary = projects.find(project => project.isDefault !== true);
+  if (ordinary) return { project: ordinary, session: (ordinary.sessions || [])[0] };
+  const fallback = projects.find(project => project.isDefault === true) || projects[0];
+  return fallback ? { project: fallback, session: (fallback.sessions || [])[0] } : null;
+}
 
 function App() {
   const [data, setData] = useState(empty);
@@ -63,6 +81,9 @@ function App() {
   const scroll = useRef(null);
   const project = data.projects.find(value => value.id === selected?.project);
   const session = project?.sessions.find(value => value.id === selected?.session);
+  const projects = data.projects.slice().sort((a, b) =>
+    Number(b.isDefault === true) - Number(a.isDefault === true));
+  const defaultOnly = !data.projects.some(value => value.isDefault !== true);
   const model = data.models.find(value => value.id === (modelId || data.defaultModelId));
   const effectiveEffort = model?.effortLevels?.includes(effort) ? effort : model?.initialEffort || '';
   const effectiveFast = !!model?.fastTier && fast;
@@ -196,8 +217,8 @@ function App() {
 
   useEffect(() => {
     refresh().then(state => {
-      const p = state.projects[0];
-      if (p) void select(p, p.sessions[0]);
+      const target = initialProject(state);
+      if (target) void select(target.project, target.session);
     }).catch(error => setNotice(errText(error)));
     api.bookmarks().then(setBookmarks).catch(error => setNotice(errText(error)));
     return api.onEvent(message => {
@@ -328,6 +349,13 @@ function App() {
       await refresh();
       setSessionView('project');
       await select(p, p.sessions[0]);
+    } catch (error) { setNotice(errText(error)); }
+  }
+
+  async function openProjectDirectory() {
+    if (!project) return;
+    try {
+      await api.openProjectDirectory(project.id);
     } catch (error) { setNotice(errText(error)); }
   }
 
@@ -622,6 +650,7 @@ function App() {
   }
 
   const docked = wide && inspectorTools.includes(panel);
+  const defaultWorkspace = project?.isDefault === true;
   function toggleSidebar() { setShowSidebar(value => !value); }
 
   useEffect(() => {
@@ -657,8 +686,8 @@ function App() {
           <button className="shell-icon" aria-label="打开项目" title="打开项目 (Ctrl+O)"
             disabled={!!run} onClick={openProject}><FolderPlus size={16}/></button>
         </div>
-        {!data.projects.length && <button className="side-action add-folder" disabled={!!run}
-          onClick={openProject}><Plus size={15}/>添加项目文件夹</button>}
+        {defaultOnly && <button className="side-action add-folder" disabled={!!run}
+          onClick={openProject}><Plus size={15}/>打开项目文件夹</button>}
         <div className="projects">
           {sessionView === 'recent' && <section className="recent">
             {!recent.length && <p className="side-label">还没有最近会话</p>}
@@ -666,14 +695,16 @@ function App() {
               onClick={() => select(p, s)} title={p.name + ' / ' + s.title}>
               <MessageSquare size={14}/><span>{s.title}</span></button>)}
           </section>}
-          {sessionView === 'project' && data.projects.map(p => <div className="project" key={p.id}>
+          {sessionView === 'project' && projects.map(p => <div className={'project' + (p.isDefault ? ' default-workspace' : '')} key={p.id}>
             <div className="project-row">
               <button className="project-toggle" aria-label={p.name + ' 会话'} aria-expanded={!collapsed[p.id]}
                 onClick={() => setCollapsed(previous => ({ ...previous, [p.id]: !previous[p.id] }))}>
                 {collapsed[p.id] ? <ChevronRight size={13}/> : <ChevronDown size={13}/>}
               </button>
-              <button title={p.directory} className="project-name" disabled={!!run} onClick={() => select(p, p.sessions[0])}>
-                <FolderOpen size={15}/><span>{p.name}</span>
+              <button title={p.directory}
+                className={'project-name' + (p.isDefault ? ' default' : '')} disabled={!!run}
+                onClick={() => select(p, p.sessions[0])}>
+                {p.isDefault ? <House size={15}/> : <FolderOpen size={15}/>}<span>{p.name}</span>
               </button>
               <button className="project-add" disabled={!!run} aria-label={'在 ' + p.name + ' 新建会话'}
                 title="在此项目中新建会话" onClick={() => newSession(p)}><Plus size={16}/></button>
@@ -703,6 +734,8 @@ function App() {
       <header><div className="crumb">{!showSidebar && <>{sidebarToggle}
         <button className="shell-icon" title="新建会话 (Ctrl+N)" disabled={!!run} onClick={() => newSession(project)}><SquarePen size={17}/></button></>}
         <span title={project?.directory}>{project?.name || '工作台'}</span>
+        {defaultWorkspace && <button className="shell-icon crumb-open" aria-label="打开默认工作区目录"
+          title="在资源管理器中打开默认工作区" onClick={openProjectDirectory}><FolderOpen size={14}/></button>}
         <ChevronRight size={15}/><strong>{session?.title || '新会话'}</strong></div>
         <button className={'shell-icon browser-shortcut' + (browserBusy ? ' active' : '')} disabled={!project}
           aria-label="内置浏览器" title="内置浏览器" onClick={() => setPanel(panel === 'browser' ? null : 'browser')}><Globe size={18}/></button>
@@ -725,10 +758,12 @@ function App() {
         openLink={project ? openBrowserLink : null}
         run={run} jump={jump} scroll={scroll}>
           {!items.length && !loading && <div className="welcome">
-            <div className="welcome-icon"><Terminal size={30} strokeWidth={1.8}/></div>
-            <h1>{project ? '从哪里开始？' : '打开项目，开始工作'}</h1>
-            <p>{project ? project.name : '选择本机文件夹，开始一段项目会话。'}</p>
-            {project ? <div className="suggestions">{suggestions.map(([label, text]) =>
+            <div className="welcome-icon">{defaultWorkspace ? <House size={30} strokeWidth={1.8}/> : <Terminal size={30} strokeWidth={1.8}/>}</div>
+            <h1>{project ? (defaultWorkspace ? '默认工作区已就绪' : '从哪里开始？') : '打开项目，开始工作'}</h1>
+            <p>{project ? (defaultWorkspace
+              ? '直接开始一段自由对话，或在这里处理临时脚本、资料与网页调研。'
+              : project.name) : '选择本机文件夹，开始一段项目会话。'}</p>
+            {project ? <div className="suggestions">{(defaultWorkspace ? defaultWorkspaceSuggestions : suggestions).map(([label, text]) =>
               <button key={text} onClick={() => { setDraft(text); document.querySelector('.composer textarea')?.focus(); }}><FileText size={15}/>{label}</button>)}</div>
               : <button className="primary" onClick={openProject}><FolderOpen size={16}/>选择文件夹</button>}
           </div>}

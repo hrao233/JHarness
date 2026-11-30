@@ -8,7 +8,8 @@ const path = require('node:path');
 const readline = require('node:readline');
 const readlinePromises = require('node:readline/promises');
 
-const { readSettings, updateSettings, findProject, legacyProject, addProject } = require('../shared/settings-store.cjs');
+const { readSettings, updateSettings, findProject, legacyProject, addProject,
+  ensureDefaultWorkspace, defaultWorkspaceDirectory } = require('../shared/settings-store.cjs');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const VERSION = '0.1.0';
@@ -23,6 +24,7 @@ Usage:
 
 Options:
   --project <path>       Project root (default: current directory)
+  --default              Use the managed default workspace (exclusive with --project)
   --session <uuid>       Reuse an explicit session
   --new-session          Create a new session for this project
   --permission <mode>    ask | assist | plan | full | durable (default: ask)
@@ -54,6 +56,8 @@ function parse(argv) {
   const options = {
     command,
     project: process.cwd(),
+    projectExplicit: false,
+    default: false,
     session: '',
     newSession: false,
     permission: 'ask',
@@ -69,8 +73,15 @@ function parse(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') options.help = true;
-    else if (arg === '--project') { options.project = value(i, arg); i++; }
-    else if (arg === '--session') { options.session = value(i, arg); i++; }
+    else if (arg === '--project') {
+      if (options.default) throw new Error('--default 与 --project 不能同时使用。');
+      options.project = value(i, arg);
+      options.projectExplicit = true;
+      i++;
+    } else if (arg === '--default') {
+      if (options.projectExplicit) throw new Error('--default 与 --project 不能同时使用。');
+      options.default = true;
+    } else if (arg === '--session') { options.session = value(i, arg); i++; }
     else if (arg === '--new-session') options.newSession = true;
     else if (arg === '--permission') { options.permission = value(i, arg); i++; }
     else if (arg === '--json') options.json = true;
@@ -90,10 +101,19 @@ function parse(argv) {
 }
 
 async function identity(options, dataDirectory, readOnly = false) {
-  const project = await fs.realpath(path.resolve(options.project));
-  if (!(await fs.stat(project)).isDirectory()) throw new Error('项目路径不是目录。');
+  const managed = defaultWorkspaceDirectory(dataDirectory);
+  let project = options.default ? managed : await fs.realpath(path.resolve(options.project));
+  if (!options.default && !(await fs.stat(project)).isDirectory()) throw new Error('项目路径不是目录。');
   function select(settings) {
-    let entry = findProject(settings, project);
+    if (!Array.isArray(settings.projects)) settings.projects = [];
+    if (options.default && !readOnly) ensureDefaultWorkspace(settings, dataDirectory);
+    let entry;
+    if (options.default) {
+      entry = settings.projects.find(item => item.isDefault === true) || null;
+      if (!readOnly) project = entry?.directory || managed;
+    } else {
+      entry = findProject(settings, project);
+    }
     const source = entry ? 'desktop' : 'cli';
     const legacy = !entry || options.session ? legacyProject(dataDirectory, project) : null;
     if (!entry && readOnly) {

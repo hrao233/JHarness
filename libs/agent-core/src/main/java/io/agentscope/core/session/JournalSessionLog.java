@@ -345,6 +345,7 @@ public final class JournalSessionLog implements SessionLog {
         var head = head();
         if (after < 0 || through < after || through > head.seq())
             throw new IllegalArgumentException("Invalid committed prefix");
+        if (after == through) return List.of();
         // One round-trip per journal instead of one per segment: bulk-load the committed
         // segments up front when the backend can list and batch-read, and walk the commit
         // chain in memory. Backends without discovery fall back to per-segment reads.

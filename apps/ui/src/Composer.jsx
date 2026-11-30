@@ -52,7 +52,7 @@ function rankFiles(files, query) {
 export function Composer({ draft, setDraft, project, loading, sendBlocked, run, send, stop, parts, remove, attach,
     pasteImage, loadProjectFiles,
     availableParts, loadParts, addPart, permission, setPermission, models, modelId, model,
-    defaultModelId, effort, setEffort, fast, setFast, selectModel, settings, canSteer, queueTask }) {
+    defaultModelId, effort, setEffort, fast, setFast, selectModel, settings, canSteer, queueTask, changingPermission }) {
   const [menu, setMenu] = useState(null);
   const [confirmFullAccess, setConfirmFullAccess] = useState(false);
   const [atState, setAtState] = useState(null);
@@ -186,9 +186,9 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
       </button>)}
     </div>}
     <textarea ref={inputRef} rows="2" maxLength={16000} value={draft}
-      placeholder={!project ? '先打开项目文件夹' : run ? '补充当前任务，或排队后续任务'
+      placeholder={!project ? '先打开项目文件夹' : run ? (queueTask ? '补充当前任务，或排队后续任务' : '补充当前任务，Enter 发送')
         : '和 JHarness 一起工作（输入 @ 引用项目文件，Ctrl+V 粘贴截图）'}
-      aria-label="消息" disabled={!project || loading} readOnly={!!run && !canSteer}
+      aria-label="消息" disabled={!project || loading}
       onPaste={handlePaste}
       onChange={event => {
         const value = event.target.value;
@@ -253,7 +253,7 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
           </div>}
         </div>
         <div className="menu-anchor">
-          <button type="button" ref={permissionButton} className="compose-button permission-button" disabled={!!run}
+          <button type="button" ref={permissionButton} className="compose-button permission-button" disabled={!!run && changingPermission}
             aria-expanded={menu === 'permission'} onClick={() => toggle('permission')}>
             <choice.Icon size={17}/>{choice.label}
           </button>
@@ -329,8 +329,8 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
         </div>
         {run ? <>
           {canSteer && draft.trim() && <>
-            <button type="button" className="compose-button icon-button queue-task-button"
-              title="排队作为后续任务" aria-label="排队作为后续任务" onClick={queueTask}><ListPlus size={18}/></button>
+            {queueTask && <button type="button" className="compose-button icon-button queue-task-button"
+              title="排队作为后续任务" aria-label="排队作为后续任务" onClick={queueTask}><ListPlus size={18}/></button>}
             <button type="submit" className="send" aria-label="补充当前任务"><ArrowUp size={20}/></button>
           </>}
           <button type="button" className="send" aria-label="停止" onClick={stop}><Square size={14}/></button>
@@ -477,7 +477,7 @@ export function TaskRecovery({ task, blocked, canceling, resume, cancel, refresh
       </ApprovalCard>)}
     </div>}
     <div className="approval-actions recoverable-task-actions">
-      <button type="button" className="secondary" disabled={blocked || uncertain} onClick={cancel}>
+      <button type="button" className="secondary" disabled={blocked || uncertain || locked} onClick={cancel}>
         {canceling ? '正在取消…' : '取消任务'}
       </button>
       <button type="button" className="primary" disabled={blocked || !canResume}

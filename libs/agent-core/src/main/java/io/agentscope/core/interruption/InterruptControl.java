@@ -18,10 +18,14 @@ package io.agentscope.core.interruption;
 import io.agentscope.core.message.Msg;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 
 /** A runtime-only cooperative interrupt signal owned by one execution, never by a session. */
 public final class InterruptControl {
 
+    private volatile Sinks.Empty<Void> raised = Sinks.empty();
     private final AtomicBoolean flag = new AtomicBoolean(false);
     private final AtomicReference<Msg> userMessage = new AtomicReference<>(null);
     private final AtomicReference<InterruptSource> source =
@@ -34,17 +38,24 @@ public final class InterruptControl {
      * @param msg an optional user message associated with the interruption (ignored when {@code
      *     null})
      */
-    public void trigger(InterruptSource src, Msg msg) {
+    public synchronized void trigger(InterruptSource src, Msg msg) {
         this.source.set(src != null ? src : InterruptSource.USER);
         if (msg != null) {
             this.userMessage.set(msg);
         }
         this.flag.set(true);
+        raised.tryEmitEmpty();
     }
 
     /** @return {@code true} if this execution has been interrupted and not yet reset */
     public boolean isInterrupted() {
         return flag.get();
+    }
+
+    /** Wake a model stream that is waiting for its first or next chunk. */
+    public Mono<Void> whenInterrupted() {
+        return raised.asMono().publishOn(Schedulers.boundedElastic())
+                .then(Mono.error(() -> new InterruptedException("Agent execution interrupted")));
     }
 
     /** @return the current interrupt source */
@@ -58,8 +69,8 @@ public final class InterruptControl {
     }
 
     /** Clear the interrupt signal back to its initial (non-interrupted) state. */
-    public void reset() {
-        flag.set(false);
+    public synchronized void reset() {
+        if (flag.getAndSet(false)) raised = Sinks.empty();
         userMessage.set(null);
         source.set(InterruptSource.USER);
     }

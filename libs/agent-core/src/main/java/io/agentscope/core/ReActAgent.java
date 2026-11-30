@@ -3322,6 +3322,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     () ->
                                             SessionModels.wrap(mci.model(), rc, "REASONING").stream(
                                                     mci.messages(), mci.tools(), mci.options()))
+                            .takeUntilOther(interruption.whenInterrupted())
                             .concatMap(chunk -> checkInterrupted().thenReturn(chunk))
                             .concatMap(
                                     chunk ->
@@ -4776,6 +4777,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
             Flux<AgentEvent> modelEvents =
                     Flux.defer(() -> mci.model().stream(mci.messages(), mci.tools(), mci.options()))
+                            .takeUntilOther(interruption.whenInterrupted())
                             .concatMap(chunk -> checkInterrupted().thenReturn(chunk))
                             .concatMap(
                                     chunk ->

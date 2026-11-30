@@ -335,3 +335,47 @@ test('explore, verifier and worker subagents delegate inside the parent boundary
       if (backend.child.exitCode === null) backend.child.kill();
     }
   });
+
+test('a live interactive turn applies the new permission and consumes steering before finishing', { timeout: 30000 }, async () => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'jharness-steer-'));
+  const context = { projectPath: directory, projectId: randomUUID(), sessionId: randomUUID() };
+  const runId = randomUUID();
+  const correction = 'use the corrected direction';
+  let release;
+  const ready = new Promise(resolve => { release = resolve; });
+  const calls = [];
+  const server = createServer(async (request, response) => {
+    let raw = '';
+    for await (const chunk of request) raw += chunk;
+    calls.push(JSON.parse(raw).messages);
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (calls.length === 1) {
+      response.write(sse({ role: 'assistant', content: 'working' }, null));
+      await ready;
+      response.end(sse({ tool_calls: [{ index: 0, id: 'live-file', type: 'function',
+        function: { name: 'create_file', arguments: '{"path":"live.txt","content":"written"}' } }] }, 'tool_calls'));
+    } else response.end(sse({ role: 'assistant', content: 'finished' }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const backend = launch(path.join(directory, 'data'));
+  try {
+    await backend.call('chat', { ...context, provider: 'compatible', model: 'fixture', key: 'fixture',
+      baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1', runId, permission: 'ask', message: 'write live.txt' });
+    await backend.waitEvent(runId, 'text');
+    assert.equal(await backend.call('changePermission', { ...context, runId, permission: 'full' }), true);
+    assert.equal(await backend.call('steer', { runId, message: correction }), true);
+    release();
+    await backend.waitEvent(runId, 'done');
+    assert.equal(await fs.readFile(path.join(directory, 'live.txt'), 'utf8'), 'written');
+    assert.equal(backend.events.some(e => e.event === 'approval'), false);
+    assert.ok(calls.slice(1).some(messages => messages.some(m => m.role === 'user' && JSON.stringify(m.content).includes(correction))));
+    assert.equal(await backend.call('steer', { runId, message: correction }), false);
+  } finally {
+    release();
+    server.closeAllConnections();
+    server.close();
+    await backend.closeGracefully();
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});

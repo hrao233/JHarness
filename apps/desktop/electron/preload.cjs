@@ -79,6 +79,8 @@ contextBridge.exposeInMainWorld('jharness', {
   chat: (project, session, text, run, options) => ipcRenderer.invoke('jh:chat', project, session, text, run, options),
   task: (project, session) => ipcRenderer.invoke('jh:task', project, session),
   tasks: () => ipcRenderer.invoke('jh:tasks'),
+  changePermission: (project, session, run, permission) =>
+    ipcRenderer.invoke('jh:change-permission', project, session, run, permission),
   steer: (run, message) => ipcRenderer.invoke('jh:steer', run, message),
   queueTask: (project, session, text, run, options) =>
     ipcRenderer.invoke('jh:queue-task', project, session, text, run, options),

@@ -889,6 +889,12 @@ function register() {
   });
   ipcMain.handle('jh:task', (_, projectId, sessionId) => call('task', context(projectId, sessionId)));
   ipcMain.handle('jh:tasks', () => call('tasks', { sessions: taskSessions() }));
+  ipcMain.handle('jh:change-permission', async (_, projectId, sessionId, runId, permission) => {
+    const selected = context(projectId, sessionId);
+    const applied = await call('changePermission', { ...selected, runId, permission });
+    if (applied) changeSession(projectId, sessionId, session => { session.permission = permission; });
+    return applied;
+  });
   ipcMain.handle('jh:steer', (_, runId, message) => {
     if (typeof message !== 'string' || !message.trim() || message.length > 16000) {
       throw new Error('补充指令需要在 16,000 字符以内。');
@@ -926,8 +932,10 @@ function register() {
     const autoMemory = settings().projects.find(item => item.id === projectId).autoMemory === true;
     activeRuns.add(runId);
     try {
-      return await call('resumeTask', { ...selected, ...model, turnId, runId, answers, effort, autoMemory,
+      const result = await call('resumeTask', { ...selected, ...model, permission: options.permission, turnId, runId, answers, effort, autoMemory,
         serviceTier: fast ? model.fastTier : '' });
+      if (result && options.permission) changeSession(projectId, sessionId, session => { session.permission = options.permission; });
+      return result;
     } catch (error) {
       activeRuns.delete(runId);
       throw error;
@@ -948,8 +956,10 @@ function register() {
     const autoMemory = settings().projects.find(item => item.id === projectId).autoMemory === true;
     activeRuns.add(runId);
     try {
-      return await call('reconcileTask', { ...selected, ...model, turnId, runId, answers, outcomes,
+      const result = await call('reconcileTask', { ...selected, ...model, permission: options.permission, turnId, runId, answers, outcomes,
         effort, autoMemory, serviceTier: fast ? model.fastTier : '' });
+      if (result && options.permission) changeSession(projectId, sessionId, session => { session.permission = options.permission; });
+      return result;
     } catch (error) {
       activeRuns.delete(runId);
       throw error;
@@ -1150,10 +1160,15 @@ async function smokeRecoverableTask() {
   await waitFor(
     () => task.innerText.includes('任务等待审批'),
     'Recoverable task did not expose suspended state');
+  const taskText = task.innerText;
+  const cancel = Array.from(task.querySelectorAll('button')).find(button => button.innerText === '取消任务');
+  if (!cancel || cancel.disabled) throw new Error('Recoverable task cannot be cancelled');
+  cancel.click();
+  await waitFor(() => !task.isConnected, 'Cancelled task remained visible');
   return {
     title: document.title,
     text: document.body.innerText,
-    task: task.innerText,
+    task: taskText,
     project: document.querySelector('.crumb > span')?.innerText || '',
     url: location.href
   };
@@ -1227,6 +1242,19 @@ async function smokeConversationStage(stage, fixture) {
     const submit = await waitFor(() => send() && !send().disabled && send(), 'Prompt could not be submitted');
     submit.click();
     await waitFor(() => reply(fixture.lead), 'The first stream chunk did not render');
+    await waitFor(() => !permission.disabled, 'Running task locked the permission menu');
+    permission.click();
+    (await waitFor(() => document.querySelector('.mode-full'), 'Full access option missing')).click();
+    (await waitFor(() => document.querySelector('.confirm-full-access'), 'Full access confirmation missing')).click();
+    await waitFor(() => !permission.disabled && permission.innerText.includes('完全访问'), 'Live upgrade failed');
+    permission.click();
+    (await waitFor(() => document.querySelector('.mode-ask'), 'Ask option missing')).click();
+    await waitFor(() => !permission.disabled && permission.innerText.includes('请求批准'), 'Live downgrade failed');
+    if (input.readOnly || input.disabled) throw new Error('Running task locked the message input');
+    setValue(input, HTMLTextAreaElement.prototype, fixture.steering);
+    (await waitFor(() => document.querySelector('[aria-label="补充当前任务"]'), 'Steering unavailable')).click();
+    await waitFor(() => !input.value && Array.from(document.querySelectorAll('.user-msg'))
+      .some(message => message.innerText === fixture.steering), 'Steering was not accepted');
     return;
   }
 
@@ -1297,6 +1325,23 @@ async function smokeConversationStage(stage, fixture) {
     if (sessions.length !== 2 || input.value !== '尚未发送的草稿') throw new Error('Duplicate blank or lost draft');
     const ids = await Promise.all(Array.from({ length: 8 }, () => window.jharness.newSession(project.id)));
     if (ids.some(session => session.id !== sessions[0].id)) throw new Error('Concurrent blank reuse failed');
+    setValue(input, HTMLTextAreaElement.prototype, fixture.recoveryPrompt);
+    (await waitFor(() => send() && !send().disabled && send(), 'Recovery prompt was blocked')).click();
+    await waitFor(() => reply(fixture.partial), 'Recovery fixture did not start');
+    document.querySelector('.composer button[aria-label="停止"]').click();
+    const resume = await waitFor(() => {
+      const action = document.querySelector('.recoverable-task button.primary');
+      return action && !action.disabled && action;
+    }, 'Interrupted turn had no active continue button');
+    resume.click();
+    await waitFor(() => reply(fixture.recovered) && !document.querySelector('.recoverable-task'),
+      'Continue did not complete the interrupted turn');
+    setValue(input, HTMLTextAreaElement.prototype, fixture.modePrompt);
+    (await waitFor(() => send() && !send().disabled && send(), 'Mode-switch prompt was blocked')).click();
+    await waitFor(() => reply(fixture.modePartial), 'Mode-switch fixture did not start');
+    document.querySelector('.permission-button').click();
+    (await waitFor(() => document.querySelector('.mode-create'), 'Creation mode unavailable')).click();
+    await waitFor(() => reply(fixture.modeReply), 'Mode change did not continue the original turn');
   }
   return result;
 }

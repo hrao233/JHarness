@@ -200,6 +200,13 @@ async function verifyDesktopConversation(data) {
     key: 'fixture-key',
     prompt: '创建一个需要我批准的文件',
     lead: '正在准备写入预览。',
+    steering: '继续写入前，请保留这条补充指令。',
+    recoveryPrompt: '从中断处恢复并给出结果',
+    partial: '正在生成待中断的回复。',
+    recovered: '已从原任务恢复。',
+    modePrompt: '使用新工具集继续此任务',
+    modePartial: '正在准备工具。',
+    modeReply: '新工具集已生效。',
     file: 'ConversationSmoke.txt',
     content: 'Verified from the packaged desktop.',
     reply: '已按批准内容创建文件。'
@@ -230,7 +237,25 @@ async function verifyDesktopConversation(data) {
         choices: [{ index: 0, delta, finish_reason }]
       }) + '\n\n');
       response.writeHead(200, { 'content-type': 'text/event-stream' });
-      if (stages.length === 0) {
+      const hasPrompt = prompt => messages.some(message => message.role === 'user' && JSON.stringify(message.content).includes(prompt));
+      if (hasPrompt(fixture.modePrompt)) {
+        if (!stages.includes('switching')) {
+          stages.push('switching');
+          stream({ role: 'assistant', content: fixture.modePartial });
+          return;
+        }
+        assert.ok(body.tools.some(tool => tool.function.name === 'install_plugin'));
+        stages.push('switched');
+        stream({ role: 'assistant', content: fixture.modeReply }, 'stop');
+      } else if (hasPrompt(fixture.recoveryPrompt)) {
+        if (!stages.includes('interrupted')) {
+          stages.push('interrupted');
+          stream({ role: 'assistant', content: fixture.partial });
+          return;
+        }
+        stages.push('continued');
+        stream({ role: 'assistant', content: fixture.recovered }, 'stop');
+      } else if (stages.length === 0) {
         assert.ok(messages.some(message => message.role === 'user'
           && JSON.stringify(message.content).includes('Reply with OK.')));
         stages.push('connection');
@@ -249,6 +274,7 @@ async function verifyDesktopConversation(data) {
           }) } }] }, 'tool_calls');
       } else {
         assert.deepEqual(stages, ['connection', 'preview']);
+        assert.ok(messages.some(message => message.role === 'user' && JSON.stringify(message.content).includes(fixture.steering)));
         const result = messages.find(message => message.role === 'tool');
         assert.equal(result?.tool_call_id, 'desktop-smoke-file');
         assert.equal(await readFile(target, 'utf8'), fixture.content);
@@ -278,7 +304,7 @@ async function verifyDesktopConversation(data) {
       project: fixture.projectName, url: live.url };
     assert.deepEqual(live, expected);
     assert.deepEqual(reopened, expected);
-    assert.deepEqual(stages, ['connection', 'preview', 'approved']);
+    assert.deepEqual(stages, ['connection', 'preview', 'approved', 'interrupted', 'continued', 'switching', 'switched']);
     assert.ifError(fixtureError);
     console.log('PACKAGED_DESKTOP_CONVERSATION_OK');
   } catch (error) {
@@ -357,11 +383,17 @@ async function verifyUncertainCommand(data) {
     await backend.killTree();
 
     backend = await launchPackagedBackend(workspaceRoot);
-    // The dead process's real writer lease lasts up to two minutes.
+    // The recovery card appears immediately; ownership can outlive the killed writer.
+    const locked = await backend.call('task', context);
+    if (locked.leaseSeconds > 0) {
+      await assert.rejects(backend.call('reconcileTask', {
+        ...resume, runId: randomUUID(), answers: {}, outcomes: { [callId]: 'success' }
+      }), /写入租约/);
+    }
     console.log('Waiting for the interrupted session writer lease to expire...');
     const interrupted = await poll(async () => {
       const task = await backend.call('task', context);
-      return task.status === 'interrupted' && task;
+      return task.status === 'interrupted' && task.leaseSeconds === 0 && task;
     }, 135000, 1000, 'The interrupted task did not become available after its writer lease');
     assert.equal(interrupted.turnId, awaitingApproval.turnId);
     assert.equal(interrupted.uncertain, true);

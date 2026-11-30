@@ -22,12 +22,17 @@ public final class BrowserOriginPolicy {
     private static final Pattern IPV4_AUTHORITY = Pattern.compile("^\\d{1,3}(?:\\.\\d{1,3}){3}(?::\\d{1,5})?$");
     private static final Pattern IPV6_AUTHORITY = Pattern.compile("^\\[[0-9a-fA-F:]+\\](?::\\d{1,5})?$");
 
-    private final boolean full;
+    private final java.util.function.BooleanSupplier full;
     private final Set<String> approved;
     private final Set<String> declined;
     private final BiPredicate<String, String> ask;
 
     BrowserOriginPolicy(boolean full, Set<String> approved, Set<String> declined, BiPredicate<String, String> ask) {
+        this(() -> full, approved, declined, ask);
+    }
+
+    BrowserOriginPolicy(java.util.function.BooleanSupplier full, Set<String> approved, Set<String> declined,
+            BiPredicate<String, String> ask) {
         this.full = full;
         this.approved = approved;
         this.declined = declined;
@@ -155,13 +160,13 @@ public final class BrowserOriginPolicy {
     synchronized boolean permitsSubframe(String url, String mainUrl) {
         String origin = origin(url);
         return !declined.contains(origin) && (alreadyApproved(origin)
-                || (full && origin.equals(origin(mainUrl))));
+                || (full.getAsBoolean() && origin.equals(origin(mainUrl))));
     }
 
     synchronized Boolean fastPermit(String url) {
         String origin = origin(url);
         if (declined.contains(origin)) return false;
-        if (full || alreadyApproved(origin)) return true;
+        if (full.getAsBoolean() || alreadyApproved(origin)) return true;
         return null;
     }
 

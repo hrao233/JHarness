@@ -41,6 +41,7 @@ function App() {
   const [draft, setDraft] = useState('');
   const [parts, setParts] = useState([]);
   const [availableParts, setAvailableParts] = useState(null);
+  const permissionChoice = useRef(null);
   const [perm, setPerm] = useState('assist');
   const [effort, setEffort] = useState('');
   const [fast, setFast] = useState(false);
@@ -75,6 +76,9 @@ function App() {
   const [bookmarks, setBookmarks] = useState([]);
   const [loading, setLoading] = useState(false);
   const running = useRef(null);
+  const steering = useRef(false);
+  const cancelRequest = useRef(null);
+  const [starting, setStarting] = useState(false);
   const selection = useRef(null);
   const openingSession = useRef(null);
   const [focusSession, setFocusSession] = useState(null);
@@ -147,18 +151,34 @@ function App() {
     return state;
   }
 
+  const taskRequest = useRef(null);
   async function loadTask(target) {
+    if (!target?.session) return null;
+    const token = { target };
+    taskRequest.current = token;
     setTaskPending(true);
     setTaskError('');
     try {
       const result = await api.task(target.project, target.session);
-      if (selection.current === target) setTask(result.turnId ? result : null);
+      if (selection.current !== target || taskRequest.current !== token) return null;
+      setTask(result.turnId ? result : null);
+      if (result.turnId && !permissionChoice.current) setPerm(result.permission || 'durable');
+      return result.turnId ? result : null;
     } catch (error) {
-      if (selection.current === target) setTaskError(errText(error));
+      if (selection.current === target && taskRequest.current === token) setTaskError(errText(error));
     } finally {
-      if (selection.current === target) setTaskPending(false);
+      if (selection.current === target && taskRequest.current === token) {
+        taskRequest.current = null;
+        setTaskPending(false);
+      }
     }
   }
+
+  const refreshLease = React.useCallback(() => {
+    const target = selection.current;
+    if (target && !running.current && !cancelRequest.current && taskRequest.current?.target !== target)
+      void loadTask(target);
+  }, []);
 
   async function select(p, s) {
     if (selection.current?.project === p.id && selection.current?.session === s?.id) return;
@@ -172,6 +192,7 @@ function App() {
     setModelId(s?.modelId || '');
     setEffort(s?.effort || '');
     setFast(s?.fast === true);
+    permissionChoice.current = null;
     setPerm(s?.permission || 'assist');
     setCollapsed(previous => ({ ...previous, [p.id]: false }));
     setItems([]);
@@ -250,10 +271,13 @@ function App() {
         if (selection.current === current.selection) setCompleted({ target: current.selection, id: current.id });
         running.current = null;
         setRun(null);
+        setStarting(false);
         setBrowserBusy(false);
         setPhase(null);
         setApprovals([]);
-        if (data.status && selection.current === current.selection) void loadTask(current.selection);
+        if (current.afterPermissionChange && selection.current === current.selection) {
+          void current.afterPermissionChange();
+        } else if (data.status && selection.current === current.selection) void loadTask(current.selection);
         if (current.resumed && selection.current === current.selection) {
           // A continuation replaces the interrupted turn, so reload the authoritative transcript.
           setItems(previous => clearInterruptedDrafts(previous));
@@ -510,30 +534,36 @@ function App() {
   async function send(event) {
     event?.preventDefault();
     const text = draft.trim() || (parts.length ? '请查看附加内容。' : '');
-    if (!text || rerunLock.current || loading || task || taskPending || taskError) return;
+    if (!text || rerunLock.current || loading) return;
+    if (!running.current && (task || taskPending || taskError)) return;
     if (!model?.hasKey) return setShowSettings(true);
     if (!project) return openProject();
     setNotice('');
     if (running.current) {
-      if (perm !== 'durable' || parts.length || !session) return;
-      const id = running.current.id;
+      if (running.current.submitting || running.current.stopRequested || !session || steering.current) return;
+      const { id, selection: target } = running.current;
+      steering.current = true;
       try {
         if (!await api.steer(id, text)) {
           throw new Error('当前任务已停止接收补充指令。');
         }
+        if (selection.current !== target) return;
         setItems(previous => [...previous, { id: crypto.randomUUID(), role: 'user', text, runId: id }]);
-        setDraft('');
+        setDraft(value => value.trim() === text ? '' : value);
         setJump({ turn: 'latest' });
       } catch (error) {
-        setNotice(errText(error));
-        void loadTask(selection.current);
+        if (selection.current === target) setNotice(errText(error));
+      } finally {
+        steering.current = false;
       }
       return;
     }
     let target = session;
+    setDraft('');
     const id = crypto.randomUUID();
     const reservation = { id, selection: selection.current, submitting: true };
     running.current = reservation;
+    setStarting(true);
     setRun(id);
     try {
       if (!target) {
@@ -550,16 +580,17 @@ function App() {
       if (running.current?.id === id) {
         running.current = null;
         setRun(null);
+        setStarting(false);
       }
-      setDraft(draft);
+      setDraft(value => value || draft);
       setParts(parts);
       setItems(previous => previous.filter(item => item.role !== 'user' || item.runId !== id));
       setNotice(errText(error));
       return;
     }
     reservation.submitting = false;
+    if (running.current === reservation) setStarting(false);
     setJump({ turn: 'latest' });
-    setDraft('');
     setParts([]);
     setModelId(modelId);
     setEffort(effectiveEffort);
@@ -593,11 +624,59 @@ function App() {
     }
   }
 
+  async function changePermission(value) {
+    if (value === perm) return;
+    permissionChoice.current = value;
+    setPerm(value);
+    const current = running.current;
+    if (!current) return;
+    setStarting(true);
+    try {
+      if (await api.changePermission(current.selection.project, current.selection.session, current.id, value)) {
+        if (running.current === current) setStarting(false);
+        return;
+      }
+    } catch (error) {
+      if (running.current === current) {
+        setStarting(false);
+        permissionChoice.current = perm;
+        setPerm(perm);
+        setNotice(errText(error));
+      }
+      return;
+    }
+    if (running.current !== current || current.stopRequested) return;
+    // Agents build their toolsets and child policies at startup. Reopen the same turn
+    // under the selected policy once the old writer has released its lease.
+    current.afterPermissionChange = async () => {
+      const pending = await loadTask(current.selection);
+      if (!pending || running.current || selection.current !== current.selection) return;
+      if (current.turnId ? pending.turnId !== current.turnId : pending.commandId !== current.id) return;
+      if (pending.uncertain || pending.approvals?.length || pending.leaseSeconds > 0) {
+        setNotice('请先处理当前任务的恢复提示，继续时将使用所选权限。');
+        return;
+      }
+      await resumeTask({}, {}, pending, value);
+    };
+    setNotice('正在保存当前进度，随后将使用所选权限继续。');
+    current.stopRequested = true;
+    api.stop(current.id).catch(error => {
+      if (running.current !== current) return;
+      current.afterPermissionChange = null;
+      current.stopRequested = false;
+      setStarting(false);
+      permissionChoice.current = perm;
+      setPerm(perm);
+      setNotice(errText(error));
+    });
+  }
+
   function stop() {
     const current = running.current;
     if (!current) return;
-    if (current.submitting) current.stopRequested = true;
-    else api.stop(current.id).catch(error => setNotice(errText(error)));
+    current.afterPermissionChange = null;
+    current.stopRequested = true;
+    if (!current.submitting) api.stop(current.id).catch(error => setNotice(errText(error)));
   }
 
   async function stopSubagent(item) {
@@ -614,33 +693,37 @@ function App() {
     }
   }
 
-  async function resumeTask(answers, outcomes = {}) {
+  async function resumeTask(answers, outcomes = {}, pending = task, permission = permissionChoice.current || pending?.permission || 'durable') {
     const target = selection.current;
-    if (!target?.session || !task || running.current || taskPending || taskError || cancelingTask) return;
-    if (task.uncertain && !Object.keys(outcomes).length) return;
+    if (!target?.session || !pending || running.current || cancelRequest.current === target) return;
+    if (pending.uncertain && !Object.keys(outcomes).length) return;
     if (!model?.hasKey) return setShowSettings(true);
     const id = crypto.randomUUID();
-    const reservation = { id, selection: target, submitting: true, resumed: true };
+    const reservation = { id, selection: target, submitting: true, resumed: true, turnId: pending.turnId };
     running.current = reservation;
+    setStarting(true);
     setRun(id);
     setNotice('');
     try {
-      const options = { modelId, effort: effectiveEffort, fast: effectiveFast };
-      const result = task.uncertain
-        ? await api.reconcileTask(target.project, target.session, task.turnId, id, answers, outcomes, options)
-        : await api.resumeTask(target.project, target.session, task.turnId, id, answers, options);
+      const options = { modelId, effort: effectiveEffort, fast: effectiveFast, permission };
+      const result = pending.uncertain
+        ? await api.reconcileTask(target.project, target.session, pending.turnId, id, answers, outcomes, options)
+        : await api.resumeTask(target.project, target.session, pending.turnId, id, answers, options);
       if (result === false) {
         throw new Error('任务状态已更新，请查看当前任务。');
       }
+      if (running.current === reservation) setTask(null);
       // The continuation replaces the interrupted turn, so its draft must not linger beside it.
       setItems(previous => clearInterruptedDrafts(previous));
       reservation.submitting = false;
+      if (running.current === reservation) setStarting(false);
       setJump({ turn: 'latest' });
       if (reservation.stopRequested && running.current === reservation) await api.stop(id);
     } catch (error) {
       if (running.current === reservation && reservation.submitting) {
         running.current = null;
         setRun(null);
+        setStarting(false);
         if (selection.current === target) void loadTask(target);
       }
       if (selection.current === target) setNotice(errText(error));
@@ -649,16 +732,19 @@ function App() {
 
   async function cancelTask() {
     const target = selection.current;
-    if (!target?.session || !task || task.uncertain || running.current || taskPending || taskError || cancelingTask) return;
+    if (!target?.session || !task || task.uncertain || running.current || cancelRequest.current === target) return;
+    cancelRequest.current = target;
     setCancelingTask(true);
     setNotice('');
     try {
       if (!await api.cancelTask(target.project, target.session, task.turnId)) {
         throw new Error('任务状态已更新，请查看当前任务。');
       }
+      if (selection.current === target) setTask(null);
     } catch (error) {
       if (selection.current === target) setNotice(errText(error));
     } finally {
+      if (cancelRequest.current === target) cancelRequest.current = null;
       if (selection.current === target) {
         setCancelingTask(false);
         void loadTask(target);
@@ -800,8 +886,8 @@ function App() {
         {!run && task?.liveRunId && task.approvals.map(item => <ApprovalCard key={item.id} item={item}
           openBrowser={() => setPanel('browser')} decide={decide}/>)}
         {!run && task && !task.liveRunId && <TaskRecovery key={task.turnId} task={task} canceling={cancelingTask}
-          blocked={taskPending || !!taskError || cancelingTask} resume={resumeTask} cancel={cancelTask}
-          refresh={() => { if (!running.current && selection.current) void loadTask(selection.current); }}/>}
+          blocked={cancelingTask} resume={resumeTask} cancel={cancelTask}
+          refresh={refreshLease}/>}
         {taskError && <div className="notice" role="alert">无法读取任务状态。{taskError}
           <button type="button" onClick={() => loadTask(selection.current)}>重试</button></div>}
         {project && <InterruptedApprovals key={project.id} projectId={project.id} api={api} errorText={errText}/>}
@@ -809,11 +895,11 @@ function App() {
           <button aria-label="关闭提示" onClick={() => setNotice('')}><X size={15}/></button></div>}
         <Composer draft={draft} setDraft={setDraft} project={project} loading={loading}
           sendBlocked={!!rerunning || !!task || taskPending || !!taskError} run={run} send={send} stop={stop}
-          canSteer={!!run && perm === 'durable' && !parts.length} queueTask={queueTask}
+          canSteer={!!run && !starting} queueTask={perm === 'durable' ? queueTask : null} changingPermission={starting}
           parts={parts} remove={part => setParts(previous => previous.filter(value => value !== part))}
           attach={attach} pasteImage={pasteImage} loadProjectFiles={loadProjectFiles}
           availableParts={availableParts} loadParts={loadParts} addPart={part => appendParts([part])}
-          permission={perm} setPermission={setPerm} models={data.models} modelId={modelId} model={model}
+          permission={perm} setPermission={changePermission} models={data.models} modelId={modelId} model={model}
           defaultModelId={data.defaultModelId} effort={effectiveEffort} setEffort={setEffort} fast={effectiveFast} setFast={setFast}
           selectModel={id => { setModelId(id); setEffort(''); setFast(false); }} settings={() => setShowSettings(true)}/>
       </div></div>

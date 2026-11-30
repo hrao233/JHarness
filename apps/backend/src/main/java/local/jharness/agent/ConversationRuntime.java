@@ -3,6 +3,7 @@ package local.jharness.agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.session.SessionExecution;
@@ -15,6 +16,7 @@ import io.agentscope.core.skill.repository.FileSystemSkillRepository;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.session.AgentSession;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
@@ -153,8 +155,10 @@ public final class ConversationRuntime implements AutoCloseable {
         private final ConversationEvents events;
         private final SessionLog log;
         private final String turnId;
+        private final CompletableFuture<Void> cleanup = new CompletableFuture<>();
         private final AtomicBoolean released = new AtomicBoolean();
         private volatile Disposable subscription;
+        private volatile String permission;
 
         private Running(
                 String runId,
@@ -169,6 +173,7 @@ public final class ConversationRuntime implements AutoCloseable {
                 String turnId) {
             this.runId = runId;
             this.request = request;
+            this.permission = request.permission();
             this.agent = agent;
             this.run = run;
             this.memory = memory;
@@ -230,8 +235,11 @@ public final class ConversationRuntime implements AutoCloseable {
         var reports = new TaskReportStore(request.workspace());
         ApprovedOperation requireApproval = (operation, path, before, after, deniedMessage, action) ->
                 executeApproved(runId, approvalStore, operation, path, before, after, deniedMessage, action);
-        var review = permission.equals("assist")
-                ? new WriteReview(request.auxiliary(), request.task()) : null;
+        Supplier<String> activePermission = () -> {
+            var live = runs.get(runId);
+            return live != null ? live.permission : permission;
+        };
+        var review = new WriteReview(request.auxiliary(), request.task());
         var writeGate = new ApprovedOperation() {
             @Override
             public ToolResultBlock run(
@@ -244,7 +252,7 @@ public final class ConversationRuntime implements AutoCloseable {
                 return executeWrite(
                         runId,
                         request.context().getSessionId(),
-                        permission,
+                        activePermission,
                         review,
                         requireApproval,
                         checkpoints,
@@ -269,7 +277,7 @@ public final class ConversationRuntime implements AutoCloseable {
                 return executeWrite(
                         runId,
                         request.context().getSessionId(),
-                        permission,
+                        activePermission,
                         review,
                         requireApproval,
                         checkpoints,
@@ -286,10 +294,12 @@ public final class ConversationRuntime implements AutoCloseable {
         try {
             var toolkit = new Toolkit();
             for (var tool : request.pluginTools()) {
-                toolkit.registerTool(PluginToolApproval.forMode(tool, permission, requireApproval));
+                toolkit.registerTool(PluginToolApproval.forMode(tool, "ask",
+                        (operation, path, before, after, denied, action) -> "full".equals(activePermission.get())
+                                ? action.get() : requireApproval.run(operation, path, before, after, denied, action)));
             }
             toolkit.registerTool(new ProjectTools(request.project(), request.workspace(), writeGate));
-            registerBrowser(toolkit,request,reports,() -> runId);
+            registerBrowser(toolkit,request,reports,() -> runId, activePermission);
             var command = new ProjectCommand(request.project(), requireApproval, reports, () -> runId);
             toolkit.registerTool(command);
             if (permission.equals("create")) {
@@ -393,7 +403,15 @@ public final class ConversationRuntime implements AutoCloseable {
 
     private void release(Running running, String status) {
         if (!running.released.compareAndSet(false, true)) return;
-        runs.remove(running.runId, running);
+        try {
+            closeRun(running, status);
+        } finally {
+            runs.remove(running.runId, running);
+            running.cleanup.complete(null);
+        }
+    }
+
+    private void closeRun(Running running, String status) {
         cancelApprovals(running.runId);
         running.cancelSubagents();
         try {
@@ -409,15 +427,17 @@ public final class ConversationRuntime implements AutoCloseable {
                 running.agent.close();
             } finally {
                 running.memory.close();
-                listener.event(running.runId, "done", Map.of("status", running.turnStatus(status)));
+                String terminal = running.turnStatus(status);
+                runs.remove(running.runId, running);
+                listener.event(running.runId, "done", Map.of("status", terminal));
             }
         }
     }
 
-    void registerBrowser(Toolkit toolkit, Request request, TaskReportStore reports, Supplier<String> run) throws IOException {
+    void registerBrowser(Toolkit toolkit, Request request, TaskReportStore reports, Supplier<String> run, Supplier<String> permission) throws IOException {
         var store = approvalStore(request.workspace());
         toolkit.registerTool(new BrowserSubagent(request.browsers(), request.workspace().getFileName().toString(),
-                request.context().getSessionId(), run, request.permission(), request.model(), request.browserVision(),
+                request.context().getSessionId(), run, permission, request.model(), request.browserVision(),
                 reports, (id, operation, origin, after) -> {
                     String key = requestApproval(id, store, operation, origin, "", after,
                             () -> request.browsers().operating(id));
@@ -642,17 +662,41 @@ public final class ConversationRuntime implements AutoCloseable {
         }
     }
 
+    public boolean changePermission(String runId, String projectId, String sessionId, String mode) {
+        var live = runs.get(runId);
+        var modes = List.of("ask", "assist", "full");
+        if (live == null || !modes.contains(live.permission) || !modes.contains(mode)) return false;
+        if (!sessionId.equals(live.request.context().getSessionId())
+                || !projectId.equals(live.request.workspace().getFileName().toString()))
+            throw new IllegalArgumentException("任务不属于所选会话。");
+        synchronized (live) {
+            if (live.released.get()) return false;
+            DurableConversation.recordPermission(live.log, live.turnId, mode);
+            live.permission = mode;
+            return true;
+        }
+    }
+
+    public boolean steer(String runId, String message) {
+        var live = runs.get(runId);
+        if (live == null || live.released.get()) return false;
+        if (message.isBlank() || message.length() > 16000)
+            throw new IllegalArgumentException("补充指令需要在 16,000 字符以内。");
+        AgentSession.acceptSteering(live.log, live.turnId, runId, List.of(new UserMessage(message.strip())));
+        return true;
+    }
+
     public void stop(String runId) {
         var running = runs.get(runId);
         if (running == null) {
             cancelApprovals(runId);
             return;
         }
+        interrupt(running.run);
         cancelApprovals(runId);
         running.events.cancelAllSubagents(runId);
         running.cancelSubagents();
         running.command.cancelRunning();
-        interrupt(running.run);
         forceCancelLater(running);
     }
 
@@ -666,6 +710,7 @@ public final class ConversationRuntime implements AutoCloseable {
     public void shutdown(Duration budget) {
         var snapshot = List.copyOf(runs.values());
         for (var running : snapshot) {
+            if (running.released.get()) continue;
             cancelApprovals(running.runId);
             running.events.cancelAllSubagents(running.runId);
             running.cancelSubagents();
@@ -678,8 +723,12 @@ public final class ConversationRuntime implements AutoCloseable {
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0) break;
             try {
-                running.run.termination().block(Duration.ofNanos(remaining));
-            } catch (RuntimeException ignored) {
+                // The terminal signal precedes doFinally, which reads the journal one last time.
+                running.cleanup.get(remaining, TimeUnit.NANOSECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (ExecutionException | TimeoutException ignored) {
                 // The run already settled or the budget expired; release() still owns cleanup.
             }
         }
@@ -755,13 +804,14 @@ public final class ConversationRuntime implements AutoCloseable {
     }
 
     private boolean isRunning(String runId) {
-        return runs.containsKey(runId);
+        var live = runs.get(runId);
+        return live != null && !live.released.get();
     }
 
     private ToolResultBlock executeWrite(
             String runId,
             String sessionId,
-            String permission,
+            Supplier<String> permission,
             WriteReview review,
             ApprovedOperation requireApproval,
             ProjectCheckpointStore checkpoints,
@@ -775,13 +825,13 @@ public final class ConversationRuntime implements AutoCloseable {
         if (!isRunning(runId)) return ToolResultBlock.error(deniedMessage);
         Supplier<ToolResultBlock> checkpointed =
                 () -> checkpoints.runBatch(sessionId, runId, operation, targets, action);
-        if (permission.equals("full")) return checkpointed.get();
-        if (review != null) {
+        if ("full".equals(permission.get())) return checkpointed.get();
+        if ("assist".equals(permission.get())) {
             listener.event(runId, "review", Map.of("path", path, "decision", "PENDING"));
             var decision = review.assess(operation, path, before, after);
             if (!isRunning(runId)) return ToolResultBlock.error(deniedMessage);
             listener.event(runId, "review", Map.of("path", path, "decision", decision.name()));
-            if (decision == WriteReview.Decision.APPROVE) return checkpointed.get();
+            if (decision == WriteReview.Decision.APPROVE && "assist".equals(permission.get())) return checkpointed.get();
             if (decision == WriteReview.Decision.DENY) return ToolResultBlock.error(deniedMessage);
         }
         return requireApproval.run(operation, path, before, after, deniedMessage, checkpointed);

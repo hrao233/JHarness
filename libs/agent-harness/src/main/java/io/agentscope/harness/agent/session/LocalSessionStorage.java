@@ -127,7 +127,18 @@ public final class LocalSessionStorage implements AtomicSessionStorage {
     public Map<String, Value> readAll(Collection<String> keys) {
         if (transactionalStorage != null) {
             // Preserve path guards before the SQLite delegate reads the batch over one connection.
-            for (String key : keys) path(key);
+            var directories = new java.util.HashMap<Path, Boolean>();
+            for (String key : keys) {
+                Path file = root.resolve(key).normalize();
+                if (!file.startsWith(root)) throw new IllegalArgumentException("Journal path traversal");
+                Path parent = file.getParent();
+                boolean exists = directories.computeIfAbsent(parent, directory -> {
+                    path(root.relativize(directory).toString());
+                    return !Files.notExists(directory);
+                });
+                if (exists && Files.isSymbolicLink(file))
+                    throw new SessionLogException("Journal symlink paths are not supported");
+            }
             return transactionalStorage.readAll(keys);
         }
         return AtomicSessionStorage.super.readAll(keys);

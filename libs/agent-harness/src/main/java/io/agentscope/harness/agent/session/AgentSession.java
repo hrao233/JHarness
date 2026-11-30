@@ -280,7 +280,12 @@ public final class AgentSession implements AutoCloseable {
 
     private InputReceipt steer(String expectedTurn, List<Msg> input) {
         ensureOpen();
-        return inbox.locked(
+        return acceptSteering(log, expectedTurn, null, input);
+    }
+
+    /** Accept steering for a live turn, including callers that drive the agent directly. */
+    public static InputReceipt acceptSteering(SessionLog log, String expectedTurn, String expectedRun, List<Msg> input) {
+        return new SessionInbox(log).locked(
                 tx -> {
                     var view = tx.snapshot();
                     var head = log.head();
@@ -289,7 +294,8 @@ public final class AgentSession implements AutoCloseable {
                             || head.leaseUntil() <= System.currentTimeMillis())
                         throw new IllegalStateException(
                                 "No running task accepts steering; submit or resume explicitly");
-                    if (expectedTurn != null && !expectedTurn.equals(view.turnId()))
+                    if ((expectedTurn != null && !expectedTurn.equals(view.turnId()))
+                            || (expectedRun != null && !expectedRun.equals(view.runId())))
                         throw new IllegalStateException("Task is no longer running");
                     String id = UUID.randomUUID().toString();
                     tx.accept(
@@ -322,10 +328,10 @@ public final class AgentSession implements AutoCloseable {
     /** Optional execution guard prevents a stale UI action from stopping a newer run. */
     public boolean interrupt(String expectedRunId) {
         ensureOpen();
-        return inbox.locked(
+        String interruptedRun = inbox.locked(
                 tx -> {
                     var view = tx.snapshot();
-                    if (view.runId() == null) return false;
+                    if (view.runId() == null) return null;
                     if (expectedRunId != null && !expectedRunId.equals(view.runId()))
                         throw new IllegalStateException("Execution is no longer active");
                     tx.accept(
@@ -336,8 +342,13 @@ public final class AgentSession implements AutoCloseable {
                                     List.of(),
                                     List.of(view.runId())));
                     tx.close(view.turnId(), view.runId());
-                    return true;
+                    return view.runId();
                 });
+        if (interruptedRun == null) return false;
+        synchronized (this) {
+            if (active != null && interruptedRun.equals(active.runId())) active.interrupt();
+        }
+        return true;
     }
 
     public List<Task> tasks() {

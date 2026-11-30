@@ -114,17 +114,14 @@ public final class Backend {
 
     private void run() throws Exception {
         var workers = Executors.newFixedThreadPool(4);
+        var stops = Executors.newSingleThreadExecutor();
         var commitWorkers = new ThreadPoolExecutor(0, 4, 30, TimeUnit.SECONDS, new SynchronousQueue<>());
         try (var reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 var request = json.readTree(line);
                 if (request.path("method").asText().equals("stop")) {
-                    String runId = request.path("params").path("runId").asText();
-                    browsers.stop(runId);
-                    conversations.stop(runId);
-                    durableConversations.stop(runId);
-                    send(Map.of("id", request.path("id").asText(), "result", true));
+                    stops.submit(() -> handle(request));
                 } else if (request.path("method").asText().equals("generateCommitMessage")) {
                     try {
                         commitWorkers.execute(() -> handle(request));
@@ -137,6 +134,7 @@ public final class Backend {
             }
         } finally {
             closeResources();
+            stops.shutdownNow();
             workers.shutdownNow();
             commitWorkers.shutdownNow();
         }
@@ -239,8 +237,23 @@ public final class Backend {
                         identifier(params, "sessionId"), identifier(params, "artifactId"));
                 case "verifyCriterion", "verifyJsonCriterion" -> verifyAcceptance(params,
                         "verifyJsonCriterion".equals(request.path("method").asText()));
-                case "steer" -> durableConversations.steer(
-                        identifier(params, "runId"), required(params, "message"));
+                case "changePermission" -> {
+                    String run = identifier(params, "runId");
+                    yield conversations.changePermission(run, identifier(params, "projectId"),
+                            identifier(params, "sessionId"), required(params, "permission"));
+                }
+                case "stop" -> {
+                    String run = identifier(params, "runId");
+                    conversations.stop(run);
+                    durableConversations.stop(run);
+                    browsers.stop(run);
+                    yield true;
+                }
+                case "steer" -> {
+                    String run = identifier(params, "runId");
+                    String message = required(params, "message");
+                    yield conversations.steer(run, message) || durableConversations.steer(run, message);
+                }
                 case "stopSubagent" -> stopSubagent(params);
                 case "subagents" -> {
                     var workspace = workspace(params);
@@ -539,8 +552,7 @@ public final class Backend {
         if (List.of("ask", "assist", "plan", "full", "durable", "create").contains(requested))
             return requested;
         var log = ConversationRuntime.openSession(workspace(params), context(params));
-        var inputs = io.agentscope.core.session.SessionTurns.read(log).inputs().get(turnId);
-        String recorded = DurableConversation.permission(inputs);
+        String recorded = DurableConversation.recordedPermission(log, turnId);
         return recorded.isBlank() ? "durable" : recorded;
     }
 

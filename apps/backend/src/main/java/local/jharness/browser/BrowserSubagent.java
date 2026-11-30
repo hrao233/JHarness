@@ -14,7 +14,8 @@ public final class BrowserSubagent {
         boolean ask(String run, String operation, String origin, String after);
     }
     private final BrowserHostRegistry hosts;
-    private final String project, session, permission;
+    private final String project, session;
+    private final Supplier<String> permission;
     private final Supplier<String> runId;
     private final Model model;
     private final boolean vision;
@@ -25,13 +26,19 @@ public final class BrowserSubagent {
     public BrowserSubagent(BrowserHostRegistry hosts, String project, String session, Supplier<String> runId,
             String permission, Model model, boolean vision, TaskReportStore reports, Approval approval,
             BiConsumer<String,Map<String,Object>> events) {
+        this(hosts, project, session, runId, () -> permission, model, vision, reports, approval, events);
+    }
+
+    public BrowserSubagent(BrowserHostRegistry hosts, String project, String session, Supplier<String> runId,
+            Supplier<String> permission, Model model, boolean vision, TaskReportStore reports, Approval approval,
+            BiConsumer<String,Map<String,Object>> events) {
         this.hosts=hosts; this.project=project; this.session=session; this.runId=runId;
         this.permission=permission; this.model=model; this.vision=vision; this.reports=reports;
         this.approval=approval; this.events=events;
     }
     private BrowserSession open() throws Exception {
         String run = Objects.requireNonNull(runId.get(),"缺少运行标识");
-        var policy = new BrowserOriginPolicy(permission.equals("full"),hosts.grants(project,session),
+        var policy = new BrowserOriginPolicy(() -> "full".equals(permission.get()),hosts.grants(project,session),
                 hosts.refusals(run),(origin,url) -> approval.ask(run,"browser_origin",origin,url));
         return new BrowserSession(hosts,project,session,run,policy,reports, data -> events.accept(run,data));
     }

@@ -4,10 +4,12 @@ import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionDecision;
+import io.agentscope.core.session.SessionEvent;
 import io.agentscope.core.session.SessionInbox;
 import io.agentscope.core.session.SessionInteractions;
 import io.agentscope.core.session.SessionLog;
@@ -29,6 +31,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -83,7 +86,28 @@ public final class DurableConversation implements AutoCloseable {
         }
     }
 
-    /** Permission recorded with a turn's input, so a resumed turn keeps the original mode. */
+    private static final String CHANGE_PERMISSION = "jharness/permission";
+
+    static void recordPermission(SessionLog log, String turnId, String permission) {
+        var value = new UserMessage(permission);
+        new SessionInbox(log).locked(tx -> tx.accept(new SessionInbox.Command(
+                UUID.randomUUID().toString(), CHANGE_PERMISSION, turnId, List.of(value), List.of())));
+    }
+
+    public static String recordedPermission(SessionLog log, String turnId) {
+        var override = permissionChanges(new SessionInbox(log).snapshot()).get(turnId);
+        return override != null ? override : permission(SessionTurns.read(log).inputs().get(turnId));
+    }
+
+    private static Map<String, String> permissionChanges(SessionInbox.Snapshot inbox) {
+        var changes = new LinkedHashMap<String, String>();
+        for (var command : inbox.commands()) {
+            if (CHANGE_PERMISSION.equals(command.kind()) && command.messages().size() == 1)
+                changes.put(command.turnId(), command.messages().get(0).getTextContent());
+        }
+        return changes;
+    }
+
     public static final String PERMISSION_METADATA = "jharnessPermission";
 
     private record TaskLease(SessionRuntime runtime, AgentSession.Task task) {}
@@ -136,6 +160,14 @@ public final class DurableConversation implements AutoCloseable {
         String runId = request.context().getRunId();
         synchronized (runtimes) {
             var runtime = runtime(request);
+            if (!request.permission().equals(runtime.permission))
+                throw new IllegalStateException("请先处理同一会话的排队任务，再切换权限。");
+            String previousMode = pending.permission().isBlank() ? "durable" : pending.permission();
+            if (!request.permission().equals(previousMode)) {
+                if ("plan".equals(pending.permission()) && runtime.agent.isPlanModeActive(request.context()))
+                    runtime.agent.exitPlanMode(request.context());
+                recordPermission(log, turnId, request.permission());
+            }
             runtime.currentRun.set(runId);
             AgentSession.Task task;
             if (pending.queued()) {
@@ -220,13 +252,15 @@ public final class DurableConversation implements AutoCloseable {
         for (var command : inbox.commands()) {
             if (command.execution()) commands.put(command.turnId(), command);
         }
+        var changedPermissions = permissionChanges(inbox);
+        var pendingInteractions = SessionInteractions.pending(log);
         var result = new ArrayList<TaskView>();
         for (var command : commands.values()) {
             var turn = turns.turns().stream()
                     .filter(value -> value.turnId().equals(command.turnId()))
                     .reduce((first, second) -> second)
                     .orElse(null);
-            var approvals = approvals(log, command.turnId());
+            var approvals = approvals(pendingInteractions, command.turnId());
             boolean started = turns.started().contains(command.id());
             boolean ownerOfLease =
                     liveLease && Objects.equals(head.owner(), turn == null ? null : turn.runId());
@@ -258,7 +292,7 @@ public final class DurableConversation implements AutoCloseable {
                     approvals,
                     uncertain,
                     uncertainCalls,
-                    permission(turns.inputs().get(command.turnId())),
+                    changedPermissions.getOrDefault(command.turnId(), permission(turns.inputs().get(command.turnId()))),
                     ownsLease ? 0L : Math.max(0L, (leaseMillis + 999) / 1000)));
         }
         return List.copyOf(result);
@@ -335,11 +369,14 @@ public final class DurableConversation implements AutoCloseable {
             receipt = runtime.session.task(lease.task().commandId());
             if (receipt.runId() == null || receipt.settled()) return;
         }
-        runtime.browsers.stop(runId);
-        runtime.command.cancelRunning();
-        runtime.cancelApprovals();
-        runtime.cancelSubagents();
-        runtime.session.interrupt();
+        // Signal the turn before releasing blocked tools; otherwise their results can
+        // advance the model to a successful completion before the stop is observed.
+        if (runtime.session.interrupt(receipt.runId())) {
+            runtime.browsers.stop(runId);
+            runtime.command.cancelRunning();
+            runtime.cancelApprovals();
+            runtime.cancelSubagents();
+        }
     }
 
     private SessionRuntime runtime(ConversationRuntime.Request request) throws Exception {
@@ -452,8 +489,8 @@ public final class DurableConversation implements AutoCloseable {
                 .orElseThrow(() -> new IllegalArgumentException("此任务已结束或不属于当前会话。"));
     }
 
-    private static List<Approval> approvals(SessionLog log, String turnId) {
-        return SessionInteractions.pending(log).entrySet().stream()
+    private static List<Approval> approvals(Map<String, SessionEvent> pending, String turnId) {
+        return pending.entrySet().stream()
                 .filter(entry -> turnId.equals(entry.getValue().turnId()))
                 .filter(entry -> "confirmation".equals(entry.getValue().data().get("kind")))
                 .map(entry -> {
@@ -669,7 +706,7 @@ public final class DurableConversation implements AutoCloseable {
             for (var tool : request.pluginTools()) {
                 toolkit.registerTool(tool.isReadOnly() ? tool : new ConfirmedTool(tool, projectTools, pluginGate()));
             }
-            browserApprovals.registerBrowser(toolkit,request,reports,currentRun::get);
+            browserApprovals.registerBrowser(toolkit,request,reports,currentRun::get, request::permission);
             toolkit.registerTool(projectTools);
             command = new ProjectCommand(
                     request.project(),

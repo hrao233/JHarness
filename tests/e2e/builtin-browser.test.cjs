@@ -24,7 +24,10 @@ for (const scenario of ['ask', 'durable', 'crash', 'cli', 'dev-server-ask', 'dev
     const installed = ['ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA'].some(key =>
       process.env[key] && ['Microsoft/Edge/Application/msedge.exe','Google/Chrome/Application/chrome.exe']
         .some(file => require('node:fs').existsSync(path.join(process.env[key],file))));
-    if (cli && !installed) return t.skip('CLI fallback requires an installed Edge or Chrome');
+    if (cli && !installed) {
+      assert.ok(!process.env.CI, 'The Windows CI runner must provide Edge or Chrome for the CLI fallback test');
+      return t.skip('CLI fallback requires an installed Edge or Chrome');
+    }
     const devServer = scenario.startsWith('dev-server-');
     const permission = scenario === 'crash' ? 'durable' : scenario.replace('dev-server-', '');
     const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'jharness-browser-'));

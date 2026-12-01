@@ -41,7 +41,7 @@ npm run cli -- run "读取 README 并总结项目结构" --project D:\path\to\pr
 npm run cli -- run "整理这些临时资料" --default
 ```
 
-CLI 和桌面共用 `settings.json`，并发登记会话时保留每次写入。首次打开旧 CLI 项目时会沿用已登记的项目和会话 ID。`--default` 直接使用桌面端的默认工作区（与 `--project` 互斥），共享同一项目 ID、会话列表、记忆和自动任务状态；`doctor --default` 只做诊断，不会写入 `settings.json`。`doctor` 在临时目录启动 Java 后端并检查 ping 回复，诊断不会创建项目或会话。Windows 包内提供 `release/win-unpacked/jharness-cli.cmd`。支持 `--json` NDJSON 事件、`ask/assist/full/durable` 审批模式和 `doctor` 诊断。
+CLI 和桌面共用 `settings.json`，并发登记会话时保留每次写入。首次打开旧 CLI 项目时会沿用已登记的项目和会话 ID。`--default` 直接使用桌面端的默认工作区（与 `--project` 互斥），共享同一项目 ID、会话列表、记忆和自动任务状态；`doctor --default` 只做诊断，不会写入 `settings.json`。`doctor` 在临时目录启动 Java 后端并检查 ping 回复，诊断不会创建项目或会话。Windows 包内提供 `release/win-unpacked/jharness-cli.cmd`。支持 `--json` NDJSON 事件、`ask/assist/plan/full/durable` 审批模式和 `doctor` 诊断。
 
 左侧「数据与运维」显示本地项目、会话、文件和数据量，可打开数据目录、创建完整备份、预检备份并恢复。备份包含桌面设置、全部项目 workspace 和默认工作区文件，排除隔离工作树与可重建搜索索引；每个文件带 SHA-256，恢复前会校验并自动创建当前数据的安全快照。
 
@@ -58,6 +58,12 @@ CLI 和桌面共用 `settings.json`，并发登记会话时保留每次写入。
 Agent 可以浏览目录、按名称查找、读取、编辑和新建项目内的 UTF-8 文本文件。`read_file` 支持最大 8 MiB 的文件。64 KiB 以内默认返回原文，更大的文件默认返回带行号的第一页。指定 `start_line` 和 `line_count` 可定位任意片段，续读使用结果末尾给出的行号。分页默认 120 行，最多 400 行，正文约 16,000 字符，单行超长会标记截断。编辑前后的文件均可达 8 MiB，每次替换唯一匹配的原文片段。审批等待期间文件内容变化会使此次编辑失效。新建文件上限为 1 MiB，可自动创建缺失的父目录。会话使用 Harness 持久日志。模型 Key 由 Electron 主进程通过 Windows DPAPI 加密，数据位于应用的用户数据目录。
 
 在会话里可以请 Agent 执行构建、测试或查看 Git 状态。命令在项目目录启动 Windows PowerShell，按当前 Windows 用户权限执行。每次执行前都显示完整命令和工作目录，需人工批准；批准续跑后，可续跑任务也使用同一审批入口。工具记录显示脚本退出码和合并输出，长输出保留首尾。可在任务报告的对应命令下打开完整日志。Maven 命令会列出构建期间更新的 Surefire 报告中的失败用例，包括脚本末尾其他步骤成功的情况。命令默认最多运行 120 秒（可按需配置，上限 600 秒），点击「停止」会取消任务和仍在运行的命令。
+
+### 中断恢复与子代理
+
+- 全部对话权限模式均可续跑。重开旧会话时可查看中断的流式草稿，已保存的工具结果会在续跑时复用。工具结果未知时，逐项选择「已完成」或「未执行」，可填写说明后提交。
+- 主对话可委派探索、验证和实现子代理。命令、文件写入、检查点和任务报告遵守父会话的权限规则。任务中心按会话展示运行中和近期结束的子代理，可展开结论并停止单个子代理。模型设置中的并发上限默认为 4，可调至 1–8。
+- 在「Skills 与插件」面板安装或启停插件与 MCP 服务。启用 stdio MCP 服务或更改已启用的本地命令时，Windows 原生对话框会展示待启动的命令和参数并请求确认。项目文件工具仅允许白名单中的 dotfiles，例如 `.gitignore`、`.editorconfig` 和 `.github`，凭据文件继续受限。
 
 ### 项目工具与记忆
 
@@ -99,14 +105,19 @@ apps/ui/                React 界面
 
 普通会话使用直接流式执行；选择「可续跑任务」时，桌面入口切换到 `AgentSession` 的持久任务路径。结构化输出、备用模型和原生外部工具回填仍需要各自的应用入口。
 
-然后在 JHarness 根目录运行：
+然后在 JHarness 根目录运行。先清除 `ELECTRON_RUN_AS_NODE`，用 JDK 17 生成随包分发的运行时。
 
 ```powershell
+Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 npm ci
 mvn -B -T1C clean verify
 & "$env:JAVA_HOME\bin\jlink.exe" --add-modules java.se,jdk.unsupported,jdk.crypto.ec,jdk.charsets,jdk.zipfs --strip-debug --no-header-files --no-man-pages --compress=2 --output runtime
 npm test
 npm run package:win
+npm run verify:release
+npm run check:budgets
+npm run test:packaged-upgrade
+npm run test:packaged-recovery
 ```
 
 并排保留多个 Windows 包时，可将 `JHARNESS_RELEASE_DIR` 设为待验证包的目录，再运行 `npm run check:budgets`。
@@ -115,6 +126,6 @@ npm run package:win
 
 `npm run package:win` 还会隐藏启动打包后的 Electron 应用，等待 React 渲染完成后检查页面文本，避免生成只因路径错误而白屏的 EXE。实际可用产物位于 `release/win-unpacked/JHarness.exe`。
 
-Windows 便携包包含 [版本说明](docs/releases/0.1.0.md)和逐文件 SHA-256 清单。清单记录构建时的 Git 提交和工作区状态；校验会检查包内文件是否有缺失、多出或变化。用 `npm run verify:release` 校验本地包，下载 CI 构建并解压后可用 `npm run verify:release -- <解压目录>` 校验。
+Windows 便携包包含 [版本说明](docs/releases/0.2.0.md)和逐文件 SHA-256 清单。清单记录构建时的 Git 提交和工作区状态；校验会检查包内文件是否有缺失、多出或变化。用 `npm run verify:release` 校验本地包，下载 CI 构建并解压后可用 `npm run verify:release -- <解压目录>` 校验。
 
 [产品成熟度路线图](docs/roadmap/jharness.md)列出了当前状态、后续阶段和每阶段的验收场景。[迁移进度](docs/progress/agentscope-lite.md)记录 AgentScope Lite 的迁移结果与验证。[架构](docs/architecture/agentscope-lite.md)、[设计决策](docs/decisions/)和[调研](docs/research/harness-landscape.md)提供技术背景。

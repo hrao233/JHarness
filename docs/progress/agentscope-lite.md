@@ -352,7 +352,8 @@ Verification on Windows with `ELECTRON_RUN_AS_NODE` cleared before each command:
   compatibility remain.
 - M7 now has a CLI second entry for one-shot tasks and doctor diagnostics. The
   CLI can create a desktop-visible session and use interactive or JSON output.
-  Channel adapters and concurrent multi-entry settings coordination remain.
+  Desktop and CLI coordinate writes through the shared SQLite settings lock.
+  Additional channel adapters remain.
 - M8 now has local interval/one-shot automations with run history, pause,
   resume, manual execution, cancellation and retry. Event triggers, dependency
   graphs, backoff policy and background operation while the desktop is closed
@@ -368,8 +369,9 @@ Verification on Windows with `ELECTRON_RUN_AS_NODE` cleared before each command:
   checks all bundled files and CI is configured to retain the verified bundle.
   The clean runner exposed a nested Java source package excluded by the unanchored
   runtime ignore rule. The rule is now scoped to the bundled runtime directory.
-  End-to-end clean-runner packaging and upgrade from a prior distribution remain
-  unverified.
+  Version 0.2.0 adds an automated 0.1.0-format data upgrade scenario to the
+  packaged-app tests. The Windows workflow runs it and both crash-recovery
+  scenarios before uploading the bundle.
 - M9 now has local data status, backup, integrity inspection and guarded restore.
   Named configuration profiles, selective restore and diagnostics export remain.
 
@@ -381,3 +383,22 @@ scenarios and the next delivery increments.
 - The desktop recovery card requires a decision for every uncertain tool call and accepts an optional note. The backend accepts both legacy string outcomes and the new status-and-note object. Persisted tool-result events clear uncertainty and restore the result into model context.
 - The task center can select a session, inspect its running and recent subagents and stop a running child. Recent records are bounded and retained for the lifetime of the backend process. The global concurrency setting defaults to four, clamps to one through eight and is passed through desktop, automation and CLI requests.
 - Desktop, CLI and data restore update settings through the SQLite writer lock. Atomic rename retries transient Windows sharing failures. A six-process stress test covers concurrent session and project-setting writes. CLI cleanup closes readline and stdio on forced shutdown and rejects a pending run when the backend exits unexpectedly.
+
+### 0.2.0 Windows release acceptance (2026-12-01)
+
+Local Windows verification used JDK 17 with a freshly linked bundled runtime
+and Node 22.20.0. `ELECTRON_RUN_AS_NODE` was cleared for the release checks.
+
+| Check | Observed result |
+| --- | --- |
+| `mvn -B -T1C clean verify` | All reactor modules passed. 4,208 tests passed, 23 skipped by existing conditions, 0 failures and 0 errors. The shaded JAR was 10,106,114 bytes. |
+| `npm run build:ui` | The largest JS chunk was 474.37 kB minified and 150.29 kB gzipped. The Windows packaging script enforces the 500 kB limit. |
+| `npm test` | 52 passed, 0 failed and 0 skipped. |
+| `npm run package:win` | Packaged conversation and GUI smoke tests passed. The 0.2.0 bundle included the release notes and passed manifest verification. |
+| `npm run verify:release` and `npm run check:budgets` | The manifest verified 340 files. Both the size and backend startup tests passed. |
+| `npm run test:packaged-upgrade` | The packaged desktop preserved project/session IDs, initialized the default workspace, migrated and opened a bookmark, rebuilt CJK and English FTS, continued in the original session and read memory, a task report and a checkpoint. The upgraded profile passed backup hash preflight. |
+| `npm run test:packaged-recovery` | Both forced-exit paths passed, covering uncertain tool outcomes and already persisted results. |
+
+The upgrade uses an isolated 0.1.0-format profile built from the repository's
+version-1 compatibility fixtures. The GitHub workflow uses Temurin 17 and Node
+24 on `windows-latest`, and its 0.2.0 run is pending the remote trigger.

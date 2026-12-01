@@ -72,7 +72,7 @@ test('backend answers a protocol ping within the startup budget', { timeout: 150
       pending.set(id, message => { clearTimeout(timer); resolve(message); });
       child.stdin.write(JSON.stringify({ id, method: 'ping', params: {} }) + '\n');
     });
-    assert.equal(response.result.version, '0.1.0');
+    assert.equal(response.result.version, '0.2.0');
     assert.ok(Date.now() - started < 8000, `backend did not answer within 8s: ${stderr}`);
   } finally {
     child.stdin.end();

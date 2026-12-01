@@ -9,6 +9,7 @@ const path = require('node:path');
 const { createInterface } = require('node:readline');
 const { setTimeout: delay } = require('node:timers/promises');
 const { promisify } = require('node:util');
+const { verifyUpgrade } = require('./upgrade.cjs');
 const { verifyManifest } = require('../../apps/desktop/electron/release-manifest.cjs');
 
 const executable = path.resolve(__dirname, '..', '..', 'release', 'win-unpacked', 'JHarness.exe');
@@ -34,9 +35,14 @@ async function main() {
     }
     const verified = await verifyManifest(path.join(__dirname, '..', '..', 'release', 'win-unpacked'));
     assert.equal(verified.version, require('../../package.json').version);
+    if (process.argv.includes('--upgrade')) {
+      await verifyUpgrade(data, run, executable);
+      console.log('PACKAGED_010_TO_020_UPGRADE_OK');
+      return;
+    }
     const cliHelp = await command(path.join(__dirname, '..', '..', 'release', 'win-unpacked',
       'jharness-cli.cmd'), ['--help']);
-    assert.match(cliHelp, /JHarness CLI/);
+    assert.ok(cliHelp.includes("JHarness CLI " + verified.version), cliHelp);
     assert.match(cliHelp, /jharness run/);
     const emptyData = path.join(data, 'empty');
     await mkdir(emptyData);
@@ -593,7 +599,7 @@ async function launchPackagedBackend(data) {
 async function run(data, mode = 'base', options) {
   const args = ['--jharness-smoke', '--enable-logging'];
   if (mode !== 'base') args.push('--jharness-smoke-' + mode);
-  const timeout = mode === 'conversation' ? 65000 : mode === 'base' ? 20000 : 30000;
+  const timeout = ['conversation', 'upgrade'].includes(mode) ? 65000 : mode === 'base' ? 20000 : 30000;
   const result = await launch(data, args, timeout, options);
   assert.equal(result.code, 0, result.stdout + result.stderr);
   const prefix = 'JHARNESS_SMOKE_OK ';
@@ -604,13 +610,14 @@ async function run(data, mode = 'base', options) {
   return smoke;
 }
 
-function launch(data, args, timeout, { fixture, releaseStream } = {}) {
+function launch(data, args, timeout, { fixture, releaseStream, upgradeFixture } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, {
       env: {
         ...process.env,
         ELECTRON_ENABLE_LOGGING: '1',
         JHARNESS_SMOKE_DATA: data,
+        ...(upgradeFixture ? { JHARNESS_SMOKE_UPGRADE: JSON.stringify(upgradeFixture) } : {}),
         ...(fixture ? { JHARNESS_SMOKE_CONVERSATION: JSON.stringify(fixture) } : {})
       },
       windowsHide: true

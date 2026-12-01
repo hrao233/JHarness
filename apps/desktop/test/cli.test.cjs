@@ -110,7 +110,7 @@ test('CLI reuses the desktop project and session runtime', { timeout: 90000 }, a
     assert.equal(status.projectId, projectId);
     assert.equal(status.sessionId, sessionId);
     assert.equal(status.identitySource, 'desktop');
-    assert.equal(status.backendVersion, '0.1.0');
+    assert.equal(status.backendVersion, '0.2.0');
     assert.equal(status.modelConfigured, true);
 
     const batch = await Promise.all(Array.from({ length: 8 }, (_, index) => executeCli(

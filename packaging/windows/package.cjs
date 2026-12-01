@@ -1,4 +1,5 @@
-const { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync,
+const { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync,
+  statSync,
   writeFileSync } = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
@@ -20,6 +21,14 @@ for (const input of [backend, path.join(runtime, 'bin', 'java.exe'),
   path.join(root, 'dist', 'index.html'), notes, agentScopeLicense]) {
   if (!existsSync(input)) throw new Error('Build prerequisite missing: ' + input);
 }
+const assets = path.join(root, 'dist', 'assets');
+const chunks = readdirSync(assets).filter(file => file.endsWith('.js'));
+if (!chunks.length) throw new Error('No JavaScript chunks found in ' + assets);
+for (const chunk of chunks) {
+  const bytes = statSync(path.join(assets, chunk)).size;
+  if (bytes >= 500000) throw new Error('JavaScript chunk exceeds release budget: ' + chunk + ' (' + bytes + ' bytes)');
+}
+
 function git(args) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8', windowsHide: true,
     stdio: ['ignore', 'pipe', 'ignore'] }).trim();

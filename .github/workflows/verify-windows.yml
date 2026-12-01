@@ -8,6 +8,7 @@ on:
 jobs:
   verify:
     runs-on: windows-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -22,19 +23,37 @@ jobs:
       - name: Install Node dependencies
         run: npm ci
       - name: Run full Java verification
-        run: mvn -B -T1C clean verify
+        shell: pwsh
+        run: |
+          Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+          mvn -B -T1C clean verify
       - name: Build bundled runtime
         shell: pwsh
         run: |
           & "$env:JAVA_HOME\bin\jlink.exe" --add-modules java.se,jdk.unsupported,jdk.crypto.ec,jdk.charsets,jdk.zipfs --strip-debug --no-header-files --no-man-pages --compress=2 --output runtime
-      - name: Run Node integration tests and startup budgets
-        run: npm test
-      - name: Package Windows application
-        run: npm run package:win
-      - name: Verify release manifest
-        run: npm run verify:release
-      - name: Recheck package budgets
-        run: npm run check:budgets
+      - name: Build and test the desktop and CLI
+        shell: pwsh
+        run: |
+          Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+          npm run build:ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+      - name: Package and verify Windows release
+        shell: pwsh
+        run: |
+          Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+          npm run package:win
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run verify:release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run check:budgets
+      - name: Verify data upgrade and crash recovery
+        shell: pwsh
+        run: |
+          Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+          npm run test:packaged-upgrade
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:packaged-recovery
       - name: Retain verified Windows bundle
         uses: actions/upload-artifact@v4
         with:

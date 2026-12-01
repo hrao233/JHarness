@@ -1117,7 +1117,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     const replies = Promise.allSettled(Array.from({ length: 4 }, commit));
     try {
       await held;
-      assert.equal((await call('ping', {})).version, '0.1.0');
+      assert.equal((await call('ping', {})).version, '0.2.0');
       await assert.rejects(commit(), /请稍后重试/);
     } finally {
       releaseCommits();

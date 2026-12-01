@@ -1,7 +1,7 @@
 {
   "name": "jharness",
   "productName": "JHarness",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "engines": { "node": ">=22.13.0" },
   "main": "apps/desktop/electron/main.cjs",
@@ -12,6 +12,7 @@
     "start": "electron .",
     "package:win": "npm run build:ui && node packaging/windows/package.cjs && node tests/packaged-app/smoke.cjs && npm run verify:release",
     "verify:release": "node packaging/windows/verify-release.cjs",
+    "test:packaged-upgrade": "node tests/packaged-app/smoke.cjs --upgrade",
     "test:packaged-recovery": "node tests/packaged-app/smoke.cjs --recovery",
     "test": "node --test apps/desktop/test/*.test.cjs tests/e2e/*.test.cjs tests/budgets/*.test.cjs",
     "check:budgets": "node --test tests/budgets/*.test.cjs"

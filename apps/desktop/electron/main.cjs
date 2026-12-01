@@ -1,4 +1,4 @@
-const { smokeInterruptedApproval, smokeTaskCenter, smokeRecoverableTask, smokeDesktopConversation } = require('./packaged-smoke.cjs');
+const { smokeInterruptedApproval, smokeTaskCenter, smokeRecoverableTask, smokeDesktopConversation, smokeUpgrade } = require('./packaged-smoke.cjs');
 const { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell } = require('electron');
 const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
@@ -258,9 +258,12 @@ else {
       win.webContents.once('did-finish-load', () => {
         const testApproval = process.argv.includes('--jharness-smoke-approval');
         const testTask = process.argv.includes('--jharness-smoke-task');
+        const testUpgrade = process.argv.includes('--jharness-smoke-upgrade');
         const testConversation = process.argv.includes('--jharness-smoke-conversation');
         const reopenConversation = process.argv.includes('--jharness-smoke-reopen');
-        const script = testApproval
+        const script = testUpgrade
+          ? `(${smokeUpgrade.toString()})(${JSON.stringify(JSON.parse(process.env.JHARNESS_SMOKE_UPGRADE))})`
+          : testApproval
           ? `(${smokeInterruptedApproval.toString()})()`
           : testTask
             ? `(${smokeRecoverableTask.toString()})()`
@@ -277,7 +280,7 @@ else {
               console.error('JHARNESS_SMOKE_ERROR ' + error.message);
               app.exit(1);
             });
-        }, testApproval || testConversation || reopenConversation ? 0 : 1200);
+        }, testApproval || testConversation || reopenConversation || testUpgrade ? 0 : 1200);
       });
     }
     win.once('closed', () => browserPanes.close());

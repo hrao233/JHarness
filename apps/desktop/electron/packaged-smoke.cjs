@@ -384,4 +384,54 @@ async function smokeDesktopConversation(win, reopen) {
 }
 
 
-module.exports = { smokeInterruptedApproval, smokeTaskCenter, smokeRecoverableTask, smokeDesktopConversation };
+async function smokeUpgrade(fixture) {
+  const api = window.jharness;
+  const { projectId, sessionId, englishSessionId, baseUrl, prompt } = fixture;
+  async function waitFor(check, message) {
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      const value = check();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error(message);
+  }
+
+  const projects = (await api.state()).projects;
+  const history = await api.history(projectId, sessionId);
+  const englishHistory = await api.history(projectId, englishSessionId);
+  const bookmarks = await api.bookmarks();
+  const chinese = await api.searchSessions('旧版迁移');
+  const english = await api.searchSessions('legacy answer');
+  const memory = await api.memory(projectId, 'list');
+  const reports = await api.report(projectId, sessionId);
+  const checkpoints = await api.checkpoints(projectId, sessionId);
+  const checkpoint = await api.checkpoint(projectId, fixture.checkpointId);
+
+  const library = await waitFor(() => document.querySelector('button[title="资料库"]'), 'Library button missing');
+  library.click();
+  const bookmark = await waitFor(() => document.querySelector('.nav-library .library-item button'), 'Bookmark did not render');
+  bookmark.click();
+  const original = await waitFor(
+    () => !document.querySelector('.nav-library') && document.querySelector('[data-message-id="legacy-import-user"]'),
+    'Bookmark did not open its original message');
+
+  await api.saveModel({ provider: 'compatible', model: 'upgrade-fixture', key: 'fixture-key', baseUrl, makeDefault: true });
+  const runId = crypto.randomUUID();
+  let terminal;
+  const off = api.onEvent(event => {
+    if (event.runId === runId && (event.event === 'done' || event.event === 'error')) terminal = event;
+  });
+  try {
+    await api.chat(projectId, sessionId, prompt, runId, { permission: 'ask' });
+    await waitFor(() => terminal, 'Continued conversation did not finish');
+    if (terminal.event === 'error') throw new Error(terminal.data.message);
+    const continued = await api.history(projectId, sessionId);
+    return { url: location.href, original: original.dataset.messageId, projects, history, englishHistory,
+      bookmarks, chinese, english, memory, reports, checkpoints, checkpoint, continued };
+  } finally {
+    off();
+  }
+}
+
+module.exports = { smokeInterruptedApproval, smokeTaskCenter, smokeRecoverableTask, smokeDesktopConversation, smokeUpgrade };

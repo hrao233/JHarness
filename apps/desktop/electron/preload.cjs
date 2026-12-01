@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('jharness', {
   browserLayout: (project, bounds) => ipcRenderer.invoke('jh:browser-layout', project, bounds),
@@ -64,6 +64,8 @@ contextBridge.exposeInMainWorld('jharness', {
   testModel: input => ipcRenderer.invoke('jh:test-model', input),
   saveModel: input => ipcRenderer.invoke('jh:save-model', input),
   attach: (project, kind) => ipcRenderer.invoke('jh:attachment', project, kind),
+  attachPaths: (project, paths) => ipcRenderer.invoke('jh:attachment-paths', project, paths),
+  getPathForFile: file => (webUtils && typeof webUtils.getPathForFile === 'function' ? webUtils.getPathForFile(file) : (file?.path || '')),
   pasteImage: (project, payload) => ipcRenderer.invoke('jh:paste-image', project, payload),
   projectParts: project => ipcRenderer.invoke('jh:project-parts', project),
   projectFiles: project => ipcRenderer.invoke('jh:project-files', project),

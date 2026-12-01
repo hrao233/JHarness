@@ -666,7 +666,7 @@ public final class DurableConversation implements AutoCloseable {
             // The session confirms side effects before invoking their tool bodies.
             ApprovedOperation confirmed = (operation, path, before, after, denied, action) -> action.get();
             var tools = new ConversationToolkit(request, browserApprovals, reports, checkpointGate(), confirmed,
-                    currentRun::get, request::permission, (tool, project) -> tool.isReadOnly()
+                    currentRun::get, request::permission, (tool, project) -> tool.isReadOnly() || "full".equals(permission)
                             ? tool : new ConfirmedTool(tool, project, pluginGate()), listener);
             command = tools.command;
             var gate = confirmationGate();
@@ -820,12 +820,13 @@ public final class DurableConversation implements AutoCloseable {
             return liveApproval().run(operation, path, before, after, denied, checkpointed);
         }
 
-        /** Command gate handed to {@code verifier}/{@code worker}: always a user decision. */
+        /** Command gate handed to {@code verifier}/{@code worker}: auto-approves in {@code full} mode. */
         private ApprovedOperation subagentCommandGate() {
             return (operation, path, before, after, denied, action) -> {
                 if (closed.get()) return ToolResultBlock.error(denied);
                 if ("plan".equals(permission))
                     return ToolResultBlock.error("规划模式下的子代理不能执行命令。");
+                if ("full".equals(permission)) return action.get();
                 return liveApproval().run(operation, path, before, after, denied, action);
             };
         }
@@ -892,7 +893,8 @@ public final class DurableConversation implements AutoCloseable {
             return new ConfirmationGate() {
                 @Override
                 public boolean autoApproved(String name) {
-                    return "full".equals(permission) && WRITE_TOOLS.contains(name);
+                    return "full".equals(permission)
+                            && (WRITE_TOOLS.contains(name) || CONFIRMED_TOOLS.contains(name));
                 }
 
                 @Override
@@ -954,6 +956,9 @@ public final class DurableConversation implements AutoCloseable {
         private Mono<PermissionDecision> standardDecisionForPlugin(String name, Map<String, Object> input) {
             if ("plan".equals(permission)) {
                 return Mono.just(PermissionDecision.deny("规划模式下不允许运行外部插件工具。"));
+            }
+            if ("full".equals(permission)) {
+                return Mono.just(PermissionDecision.allow("完全访问权限自动批准外部插件工具。"));
             }
             return Mono.just(PermissionDecision.ask("批准拟运行的外部插件工具"));
         }

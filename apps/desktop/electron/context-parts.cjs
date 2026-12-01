@@ -7,6 +7,23 @@ const maxImageBytes = 5 * 1024 * 1024;
 const excluded = new Set(['node_modules', 'target', 'build', 'dist', 'vendor']);
 const visible = entry => !entry.name.startsWith('.') && !excluded.has(entry.name.toLowerCase());
 
+function formatSize(bytes) {
+  if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + ' MiB';
+  return (bytes / 1024).toFixed(1) + ' KiB';
+}
+
+function decodeUtf8Buffer(buffer, truncated = false) {
+  if (!truncated) {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  }
+  for (let trim = 0; trim <= Math.min(3, buffer.length); trim++) {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, buffer.length - trim));
+    } catch { /* Trim incomplete multi-byte UTF-8 sequence at the 64 KiB cut boundary. */ }
+  }
+  throw new Error('请选择 UTF-8 文本或 PNG、JPEG、WebP 图片。');
+}
+
 async function readBytes(file, limit, sizeError) {
   const handle = await fs.open(file, 'r');
   try {
@@ -30,10 +47,70 @@ async function readBytes(file, limit, sizeError) {
 async function readText(file) {
   const buffer = await readBytes(file, maxBytes, '文本文件超过 64 KiB。');
   let text;
-  try { text = new TextDecoder('utf-8', { fatal: true }).decode(buffer); }
-  catch { throw new Error('请选择 UTF-8 文本或 PNG、JPEG 图片。'); }
+  try { text = decodeUtf8Buffer(buffer, false); }
+  catch { throw new Error('请选择 UTF-8 文本或 PNG、JPEG、WebP 图片。'); }
   if (!text.trim() || text.includes('\u0000')) throw new Error('请选择非空 UTF-8 文本。');
   return text;
+}
+
+async function describeFileLocation(file, project) {
+  try {
+    const realProject = await fs.realpath(project);
+    const realFile = await fs.realpath(file);
+    const rel = path.relative(realProject, realFile);
+    const inside = rel && !path.isAbsolute(rel) && !rel.split(path.sep).includes('..');
+    if (inside) {
+      const normalized = rel.replace(/\\/g, '/');
+      return { inside: true, display: normalized, raw: realFile };
+    }
+    return { inside: false, display: realFile, raw: realFile };
+  } catch {
+    return { inside: false, display: file, raw: file };
+  }
+}
+
+async function readTextOrPreview(file, project) {
+  const handle = await fs.open(file, 'r');
+  let info;
+  let buffer;
+  let truncated = false;
+  try {
+    info = await handle.stat();
+    if (!info.isFile()) throw new Error('请选择普通文件。');
+    const toRead = Math.min(info.size, maxBytes);
+    truncated = info.size > maxBytes;
+    buffer = Buffer.alloc(toRead);
+    let length = 0;
+    while (length < toRead) {
+      const { bytesRead } = await handle.read(buffer, length, toRead - length, null);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    buffer = buffer.subarray(0, length);
+  } finally {
+    await handle.close();
+  }
+  const loc = await describeFileLocation(file, project);
+  let text = null;
+  try {
+    const decoded = decodeUtf8Buffer(buffer, truncated);
+    if (!decoded.includes('\u0000')) text = decoded;
+  } catch {
+    text = null;
+  }
+  if (text === null) {
+    const scope = loc.inside ? `项目内路径：${loc.display}` : `本地路径：${loc.display}（位于当前项目目录之外）`;
+    return `[二进制或非 UTF-8 文件附件]\n文件名：${path.basename(file)}\n大小：${formatSize(info.size)}\n${scope}\n说明：此文件不是纯 UTF-8 文本（如 PDF、Office 文档、压缩包或 GBK 编码文件），未内联原始字节。请按路径使用合适的工具、脚本或 Skill 读取与处理。`;
+  }
+  if (!text.trim()) {
+    const scope = loc.inside ? `项目内路径：${loc.display}` : `本地路径：${loc.display}`;
+    return `[空文本文件]\n文件名：${path.basename(file)}\n${scope}`;
+  }
+  if (!truncated) return text;
+  const locationHint = loc.inside
+    ? `该文件位于项目内：${loc.display}，如需查看后续内容请调用 read_file("${loc.display}", offset=..., limit=...)。`
+    : `原始路径：${loc.display}（位于当前项目目录之外）。`;
+  return `${text}\n\n[文件共 ${formatSize(info.size)}，已展示前 64 KiB 预览。${locationHint}]`;
 }
 
 async function entries(directory) {
@@ -59,21 +136,35 @@ async function folderListing(directory) {
 
 async function importAttachment(target, kind, project) {
   const name = path.basename(target) || target;
-  if (kind === 'file') {
+  let effectiveKind = kind;
+  if (effectiveKind === 'auto') {
+    const info = await fs.stat(target);
+    if (info.isDirectory()) effectiveKind = 'folder';
+    else if (info.isFile()) effectiveKind = 'file';
+    else throw new Error('请选择普通文件或文件夹。');
+  }
+  if (effectiveKind === 'file') {
     const extension = path.extname(name).toLowerCase();
-    if (['.png', '.jpg', '.jpeg'].includes(extension)) {
+    if (['.png', '.jpg', '.jpeg', '.webp'].includes(extension)) {
       const buffer = await readBytes(target, maxImageBytes, '图片超过 5 MiB。');
-      const png = extension === '.png';
-      const signature = Buffer.from(png ? '89504e470d0a1a0a' : 'ffd8ff', 'hex');
-      if (!buffer.subarray(0, signature.length).equals(signature)) throw new Error('图片格式与扩展名不符。');
-      return { name, kind: 'image', mime: png ? 'image/png' : 'image/jpeg', image: buffer.toString('base64') };
+      const isPng = extension === '.png';
+      const isWebp = extension === '.webp';
+      const valid = isPng
+        ? buffer.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+        : isWebp
+          ? buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF'
+            && buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+          : buffer.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'));
+      if (!valid) throw new Error('图片格式与扩展名不符。');
+      const mime = isPng ? 'image/png' : isWebp ? 'image/webp' : 'image/jpeg';
+      return { name, kind: 'image', mime, image: buffer.toString('base64') };
     }
-    return { name, kind, text: await readText(target) };
+    return { name, kind: 'file', text: await readTextOrPreview(target, project) };
   }
   const relative = path.relative(project, target);
   const inProject = relative === '' || (!path.isAbsolute(relative) && !relative.split(path.sep).includes('..'));
   const prefix = inProject ? '项目内目录 ' + (relative || '.') : '附件目录 ' + name;
-  return { name, kind, text: prefix + '\n' + await folderListing(target) };
+  return { name, kind: 'folder', text: prefix + '\n' + await folderListing(target) };
 }
 
 async function projectParts(root) {

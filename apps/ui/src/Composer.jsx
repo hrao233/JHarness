@@ -4,11 +4,10 @@ import { ArrowUp, Check, ChevronDown, ChevronRight, Compass, FileText, FolderOpe
 
 const permissionOptions = [
   { id: 'plan', label: '规划模式', description: '只读探索代码库并输出实施方案（PLAN.md），不修改项目文件', Icon: Compass },
-  { id: 'ask', label: '请求批准', description: '每次修改或创建项目文件前询问', Icon: Hand },
-  { id: 'assist', label: '帮我批准', description: '用当前模型单独审查拟议改动。审查不确定时由你决定', Icon: ShieldCheck },
+  { id: 'ask', label: '请求批准', description: '每次修改文件、运行命令或调用外部工具前询问', Icon: Hand },
+  { id: 'assist', label: '帮我批准', description: '用当前模型单独审查拟议文件改动；不确定或运行命令时由你决定', Icon: ShieldCheck },
   { id: 'create', label: '创造模式', description: '让助手编写工具插件，经你批准后安装并启用', Icon: Puzzle },
-  { id: 'durable', label: '可续跑任务', description: '支持读取、编辑和创建项目文件。写入前由你批准，任务中断后可继续', Icon: History },
-  { id: 'full', label: '完全访问权限', description: '允许项目内的可用文件操作，无需逐次批准', Icon: ShieldAlert }
+  { id: 'full', label: '完全访问权限', description: '自动允许项目内文件操作、命令运行、网络请求与外部插件，无需逐次批准', Icon: ShieldAlert }
 ];
 export const effortLabels = { none: '关闭', minimal: '最低', low: '低', medium: '中',
   high: '高', xhigh: '很高', max: '极高' };
@@ -50,14 +49,16 @@ function rankFiles(files, query) {
 }
 
 export function Composer({ draft, setDraft, project, loading, sendBlocked, run, send, stop, parts, remove, attach,
-    pasteImage, loadProjectFiles,
-    availableParts, loadParts, addPart, permission, setPermission, models, modelId, model,
+    pasteImage, dropFiles, loadProjectFiles,
+    availableParts, loadParts, addPart, permission, setPermission, durable, setDurable, models, modelId, model,
     defaultModelId, effort, setEffort, fast, setFast, selectModel, settings, canSteer, queueTask, changingPermission }) {
   const [menu, setMenu] = useState(null);
   const [confirmFullAccess, setConfirmFullAccess] = useState(false);
   const [atState, setAtState] = useState(null);
   const [atIndex, setAtIndex] = useState(0);
   const [fileCache, setFileCache] = useState({ projectId: null, files: null });
+  const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
   const box = useRef(null);
   const inputRef = useRef(null);
   const permissionButton = useRef(null);
@@ -168,7 +169,43 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
     permissionButton.current?.focus();
   }
 
-  return <><form className="composer" ref={box} onSubmit={event => { setMenu(null); void send(event); }}>
+  function canAcceptDrop(event) {
+    return Boolean(project && !run && !loading && dropFiles && event.dataTransfer?.types?.includes('Files'));
+  }
+
+  function handleDragEnter(event) {
+    if (!canAcceptDrop(event)) return;
+    event.preventDefault();
+    dragDepth.current += 1;
+    setDragging(true);
+  }
+
+  function handleDragOver(event) {
+    if (!canAcceptDrop(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  }
+
+  function handleDragLeave(event) {
+    if (!dragging) return;
+    event.preventDefault();
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragging(false);
+  }
+
+  function handleDrop(event) {
+    dragDepth.current = 0;
+    setDragging(false);
+    if (!canAcceptDrop(event)) return;
+    event.preventDefault();
+    const files = Array.from(event.dataTransfer?.files || []);
+    if (files.length) void dropFiles(files);
+  }
+
+  return <><form className={'composer' + (dragging ? ' dragging' : '')} ref={box}
+    onDragEnter={handleDragEnter} onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}
+    onSubmit={event => { setMenu(null); void send(event); }}>
+    {dragging && <div className="drop-overlay" aria-live="polite">松开鼠标即可添加文件、图片或文件夹</div>}
     {!!parts.length && <div className="attachment-list">{parts.map(part => {
       const Icon = partIcons[part.kind];
       return <span className="attachment" key={part.id || part.kind + part.source} title={part.source || part.name}>
@@ -187,7 +224,7 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
     </div>}
     <textarea ref={inputRef} rows="2" maxLength={16000} value={draft}
       placeholder={!project ? '先打开项目文件夹' : run ? (queueTask ? '补充当前任务，或排队后续任务' : '补充当前任务，Enter 发送')
-        : '和 JHarness 一起工作（输入 @ 引用项目文件，Ctrl+V 粘贴截图）'}
+        : '和 JHarness 一起工作（输入 @ 引用项目文件，拖放文件或 Ctrl+V 粘贴截图）'}
       aria-label="消息" disabled={!project || loading}
       onPaste={handlePaste}
       onChange={event => {
@@ -258,7 +295,7 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
             <choice.Icon size={17}/>{choice.label}
           </button>
           {menu === 'permission' && <div className="popover permission-menu" aria-label="选择审批方式">
-            <div className="menu-label">应如何批准文件操作？</div>
+            <div className="menu-label">应如何批准操作？</div>
             {permissionOptions.map(({ id, label, description, Icon }) =>
               <button type="button" className={'menu-row mode-' + id} key={id} aria-pressed={id === permission}
                 onClick={() => choosePermission(id)}>
@@ -267,6 +304,12 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
               </button>)}
           </div>}
         </div>
+        {setDurable && <button type="button" className="compose-button durable-button"
+          title={durable ? '可续跑已开启：支持排队后续任务，中断或挂起后可无缝继续（可与任意审批模式组合）' : '开启可续跑：支持排队后续任务与断电续跑，可与任意审批模式同时开启'}
+          aria-label="可续跑模式" aria-pressed={!!durable} disabled={!project || !!run}
+          onClick={() => setDurable(!durable)}>
+          <History size={16}/>可续跑
+        </button>}
       </div>
       <div className="action-group">
         {!!model && <div className="menu-anchor">
@@ -359,8 +402,8 @@ function FullAccessDialog({ finish }) {
     aria-labelledby="full-access-title" aria-describedby="full-access-risk"
     onCancel={event => { event.preventDefault(); close(false); }}>
     <h2 id="full-access-title"><TriangleAlert size={22}/>要开启完全访问权限吗？</h2>
-    <p>开启后，JHarness 可在当前项目中创建或修改文件，无需逐次批准。</p>
-    <p id="full-access-risk">误操作或项目内容中的恶意指令可能导致文件被意外修改、原有内容被覆盖。你可以随时从输入栏切回其他审批模式。</p>
+    <p>开启后，JHarness 可在当前项目中自动修改文件、运行命令、发起网络请求与调用已启用插件，无需逐次批准（遇到浏览器人工接管等场景仍会暂停等你处理）。</p>
+    <p id="full-access-risk">误操作或项目内容中的恶意指令可能导致文件被意外修改、命令被自动执行。你可以随时从输入栏切回其他审批模式。</p>
     <div className="dialog-actions">
       <button type="button" className="secondary" autoFocus onClick={() => close(false)}>取消</button>
       <button type="button" className="confirm-full-access" onClick={() => close(true)}><TriangleAlert size={16}/>确认开启</button>

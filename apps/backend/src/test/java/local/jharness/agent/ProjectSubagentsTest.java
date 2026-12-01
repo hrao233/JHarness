@@ -162,7 +162,7 @@ class ProjectSubagentsTest {
                 var browsers = new BrowserHostRegistry(tempDir);
                 var plugins = new ExternalPluginManager(tempDir.resolve("plugins"))) {
             conversations.start(request(workspace, project, sessionId, runId, model, browsers,
-                    plugins, "full"));
+                    plugins, "ask"));
             var observer = new Thread(() -> {
                 long deadline = System.currentTimeMillis() + 20_000L;
                 while (System.currentTimeMillis() < deadline) {

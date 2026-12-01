@@ -28,6 +28,7 @@ Options:
   --session <uuid>       Reuse an explicit session
   --new-session          Create a new session for this project
   --permission <mode>    ask | assist | plan | full | durable (default: ask)
+  --durable              Enable durable resumable execution (combinable with any permission mode)
   --json                 Emit backend events as JSON lines
   --effort <level>       Reasoning effort (default: JHARNESS_EFFORT or high)
   --fast                 Request the provider fast tier
@@ -61,6 +62,7 @@ function parse(argv) {
     session: '',
     newSession: false,
     permission: 'ask',
+    durable: false,
     json: false,
     effort: process.env.JHARNESS_EFFORT || 'high',
     fast: false,
@@ -84,6 +86,7 @@ function parse(argv) {
     } else if (arg === '--session') { options.session = value(i, arg); i++; }
     else if (arg === '--new-session') options.newSession = true;
     else if (arg === '--permission') { options.permission = value(i, arg); i++; }
+    else if (arg === '--durable') options.durable = true;
     else if (arg === '--json') options.json = true;
     else if (arg === '--effort') { options.effort = value(i, arg); i++; }
     else if (arg === '--fast') options.fast = true;
@@ -341,6 +344,7 @@ async function run(options, dataDirectory) {
       ...model,
       runId,
       permission: options.permission,
+      durable: options.durable || options.permission === 'durable',
       message,
       autoMemory,
       subagentLimit: subagentLimit(settings, projectSettings)

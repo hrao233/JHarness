@@ -3,6 +3,7 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
     const selected = context(projectId, sessionId);
     const { model, effort, fast } = conversationModel(options);
     const permission = ['ask', 'assist', 'plan', 'full', 'durable', 'create'].includes(options.permission) ? options.permission : 'assist';
+    const durable = options.durable === true || permission === 'durable';
     if (typeof message !== 'string' || !message.trim() || message.length > 16000) {
       throw new Error('请输入 16,000 字符以内的消息。');
     }
@@ -22,11 +23,11 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
         return { label: label(item), text: item.text, image: item.image, mime: item.mime, kind: item.kind };
       });
       const autoMemory = settings().projects.find(item => item.id === projectId).autoMemory === true;
-      await call('chat', { ...selected, ...model, message, runId, parts, permission, effort, autoMemory, subagentLimit: subagentLimit(settings(), settings().projects.find(item => item.id === projectId)),
+      await call('chat', { ...selected, ...model, message, runId, parts, permission, durable, effort, autoMemory, subagentLimit: subagentLimit(settings(), settings().projects.find(item => item.id === projectId)),
         serviceTier: fast ? model.fastTier : '' });
       const title = changeSession(projectId, sessionId, session => {
         if (session.title === '新会话') session.title = message.trim().replace(/\s+/g, ' ').slice(0, 40);
-        Object.assign(session, { modelId: options.modelId || '', effort, fast, permission, updatedAt: Date.now() });
+        Object.assign(session, { modelId: options.modelId || '', effort, fast, permission, durable, updatedAt: Date.now() });
         return session.title;
       });
       for (const part of requested) attachments.delete(part.id);
@@ -56,14 +57,15 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
     if (typeof message !== 'string' || !message.trim() || message.length > 16000) {
       throw new Error('请输入 16,000 字符以内的消息。');
     }
+    const permission = ['ask', 'assist', 'plan', 'full', 'durable', 'create'].includes(options.permission) ? options.permission : 'durable';
     const autoMemory = settings().projects.find(item => item.id === projectId).autoMemory === true;
     activeRuns.add(runId);
     try {
-      await call('chat', { ...selected, ...model, message, runId, parts: [], permission: 'durable', effort,
+      await call('chat', { ...selected, ...model, message, runId, parts: [], permission, durable: true, effort,
         autoMemory, subagentLimit: subagentLimit(settings(), settings().projects.find(item => item.id === projectId)), serviceTier: fast ? model.fastTier : '' });
       changeSession(projectId, sessionId, session => {
         if (session.title === '新会话') session.title = message.trim().replace(/\s+/g, ' ').slice(0, 40);
-        Object.assign(session, { modelId: options.modelId || '', effort, fast, permission: 'durable', updatedAt: Date.now() });
+        Object.assign(session, { modelId: options.modelId || '', effort, fast, permission, durable: true, updatedAt: Date.now() });
       });
       return true;
     } catch (error) {

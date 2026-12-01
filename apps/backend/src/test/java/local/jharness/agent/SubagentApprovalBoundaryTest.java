@@ -117,6 +117,20 @@ class SubagentApprovalBoundaryTest {
         assertFalse(Files.exists(project.resolve("Denied.txt")));
     }
 
+    @Test
+    void durableFullSessionAutoApprovesSubagentWritesAndCommands() throws Exception {
+        Path project = Files.createDirectories(tempDir.resolve("full-project")).toRealPath();
+        Path workspace = Files.createDirectories(tempDir.resolve("full-workspace")).toRealPath();
+        Files.writeString(project.resolve("README.md"), "# Fixture\n");
+
+        var result = runDurableSession(project, workspace, false, "full");
+        assertTrue(result.approvals().isEmpty(),
+                "a durable full-access session must auto-approve writes and commands: " + result.approvals());
+        assertEquals("WORKER-WROTE", Files.readString(project.resolve("Denied.txt")));
+        assertTrue(Files.exists(project.resolve("DENIED-RAN.txt")),
+                "a durable full-access subagent command must execute without prompting");
+    }
+
     // ------------------------------------------------------------------
     // Harness
     // ------------------------------------------------------------------

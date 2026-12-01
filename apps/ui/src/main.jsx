@@ -43,6 +43,7 @@ function App() {
   const [availableParts, setAvailableParts] = useState(null);
   const permissionChoice = useRef(null);
   const [perm, setPerm] = useState('assist');
+  const [durable, setDurable] = useState(false);
   const [effort, setEffort] = useState('');
   const [fast, setFast] = useState(false);
   const [modelId, setModelId] = useState('');
@@ -162,7 +163,14 @@ function App() {
       const result = await api.task(target.project, target.session);
       if (selection.current !== target || taskRequest.current !== token) return null;
       setTask(result.turnId ? result : null);
-      if (result.turnId && !permissionChoice.current) setPerm(result.permission || 'durable');
+      if (result.turnId && !permissionChoice.current) {
+        if (result.permission === 'durable' || !result.permission) {
+          setPerm('ask');
+          setDurable(true);
+        } else {
+          setPerm(result.permission);
+        }
+      }
       return result.turnId ? result : null;
     } catch (error) {
       if (selection.current === target && taskRequest.current === token) setTaskError(errText(error));
@@ -193,7 +201,13 @@ function App() {
     setEffort(s?.effort || '');
     setFast(s?.fast === true);
     permissionChoice.current = null;
-    setPerm(s?.permission || 'assist');
+    if (s?.permission === 'durable') {
+      setPerm('ask');
+      setDurable(true);
+    } else {
+      setPerm(s?.permission || 'assist');
+      setDurable(s?.durable === true);
+    }
     setCollapsed(previous => ({ ...previous, [p.id]: false }));
     setItems([]);
     setJump(null);
@@ -443,6 +457,22 @@ function App() {
     } catch (error) { setNotice(errText(error)); }
   }
 
+  async function dropFiles(files) {
+    if (!project || run || loading || !files?.length) return;
+    const target = selection.current;
+    const paths = files
+      .map(file => (typeof api.getPathForFile === 'function' ? api.getPathForFile(file) : (file?.path || '')))
+      .filter(Boolean);
+    if (!paths.length) {
+      setNotice('未能读取拖入文件的本地路径。');
+      return;
+    }
+    try {
+      const entries = await api.attachPaths(project.id, paths.slice(0, 8));
+      if (selection.current === target && entries?.length) appendParts(entries);
+    } catch (error) { setNotice(errText(error)); }
+  }
+
   async function loadProjectFiles(projectId) {
     if (!projectId || !api?.projectFiles) return [];
     try {
@@ -569,7 +599,7 @@ function App() {
       const labels = parts.map(part => part.label);
       const display = text + (labels.length ? '\n\n' + labels.join(' · ') : '');
       setItems(previous => [...previous, { id, role: 'user', text: display, runId: id }]);
-      await api.chat(project.id, target.id, text, id, { modelId, effort: effectiveEffort, fast: effectiveFast, permission: perm, parts });
+      await api.chat(project.id, target.id, text, id, { modelId, effort: effectiveEffort, fast: effectiveFast, permission: perm, durable, parts });
     } catch (error) {
       if (running.current?.id === id) {
         running.current = null;
@@ -599,14 +629,14 @@ function App() {
   async function queueTask() {
     const text = draft.trim();
     const target = selection.current;
-    if (!text || !running.current || perm !== 'durable' || parts.length || loading
+    if (!text || !running.current || !durable || parts.length || loading
       || !target?.session || !project) return;
     if (!model?.hasKey) return setShowSettings(true);
     const id = crypto.randomUUID();
     setNotice('');
     try {
       if (!await api.queueTask(project.id, target.session, text, id,
-        { modelId, effort: effectiveEffort, fast: effectiveFast })) {
+        { modelId, effort: effectiveEffort, fast: effectiveFast, permission: perm })) {
         throw new Error('无法添加排队任务。');
       }
       setItems(previous => [...previous, { id, role: 'user', text, runId: id, queued: true }]);
@@ -761,7 +791,16 @@ function App() {
       event.preventDefault();
     }
     window.addEventListener('keydown', shortcut);
-    return () => window.removeEventListener('keydown', shortcut);
+    const preventFileNav = event => {
+      if (event.dataTransfer?.types?.includes('Files')) event.preventDefault();
+    };
+    window.addEventListener('dragover', preventFileNav);
+    window.addEventListener('drop', preventFileNav);
+    return () => {
+      window.removeEventListener('keydown', shortcut);
+      window.removeEventListener('dragover', preventFileNav);
+      window.removeEventListener('drop', preventFileNav);
+    };
   }, [project]);
 
   const sidebarToggle = <button className="shell-icon" onClick={toggleSidebar}
@@ -889,11 +928,11 @@ function App() {
           <button aria-label="关闭提示" onClick={() => setNotice('')}><X size={15}/></button></div>}
         <Composer draft={draft} setDraft={setDraft} project={project} loading={loading}
           sendBlocked={!!rerunning || !!task || taskPending || !!taskError} run={run} send={send} stop={stop}
-          canSteer={!!run && !starting} queueTask={perm === 'durable' ? queueTask : null} changingPermission={starting}
+          canSteer={!!run && !starting} queueTask={durable ? queueTask : null} changingPermission={starting}
           parts={parts} remove={part => setParts(previous => previous.filter(value => value !== part))}
-          attach={attach} pasteImage={pasteImage} loadProjectFiles={loadProjectFiles}
+          attach={attach} pasteImage={pasteImage} dropFiles={dropFiles} loadProjectFiles={loadProjectFiles}
           availableParts={availableParts} loadParts={loadParts} addPart={part => appendParts([part])}
-          permission={perm} setPermission={changePermission} models={data.models} modelId={modelId} model={model}
+          permission={perm} setPermission={changePermission} durable={durable} setDurable={setDurable} models={data.models} modelId={modelId} model={model}
           defaultModelId={data.defaultModelId} effort={effectiveEffort} setEffort={setEffort} fast={effectiveFast} setFast={setFast}
           selectModel={id => { setModelId(id); setEffort(''); setFast(false); }} settings={() => setShowSettings(true)}/>
       </div></div>

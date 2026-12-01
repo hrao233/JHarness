@@ -149,7 +149,7 @@ final class BrowserSession implements AutoCloseable {
             if (frame.hasNonNull("id")) mainFrame = frame;
             awaitingCommit = false;
             navigationRevision++;
-            String url = frame.path("url").asText();
+            String url = frameUrl(frame);
             if ("about:blank".equals(url)) facts.location(url,"");
             else decide(url, false, allowed -> {
                 if (frame.hasNonNull("id") && mainFrame != frame) return;
@@ -165,14 +165,24 @@ final class BrowserSession implements AutoCloseable {
             }
         }
     }
-    String url() { return frame().path("url").asText(); }
+    String url() { return frameUrl(frame()); }
     private JsonNode frame() {
         return cdp.send("Page.getFrameTree", Map.of()).path("frameTree").path("frame");
     }
+    private static String frameUrl(JsonNode frame) {
+        String url = frame.path("url").asText("");
+        String fragment = frame.path("urlFragment").asText("");
+        return fragment.isEmpty() || url.indexOf('#') >= 0 ? url : url + fragment;
+    }
     JsonNode evaluate(String expression) {
+        return evaluate(expression, null);
+    }
+    private JsonNode evaluate(String expression, String expectedUrl) {
         awaitAssistant();
         var frame = frame();
-        String url = frame.path("url").asText();
+        String url = frameUrl(frame);
+        if (expectedUrl != null && !expectedUrl.equals(url))
+            throw new IllegalArgumentException("元素编号已失效，请刷新快照");
         if (frame.hasNonNull("unreachableUrl")) throw new IllegalStateException("页面未成功加载");
         if (!"about:blank".equals(url)) require(url);
         int context = cdp.send("Page.createIsolatedWorld", Map.of("frameId",frame.path("id").asText(),
@@ -192,7 +202,7 @@ final class BrowserSession implements AutoCloseable {
     }
     static String quote(Object value) { return CdpClient.JSON.valueToTree(value).toString(); }
     JsonNode element(Integer ref, String selector, String body) {
-        if (ref != null && (!refs.containsKey(ref) || !snapshotUrl.equals(url())))
+        if (ref != null && !refs.containsKey(ref))
             throw new IllegalArgumentException("元素编号已失效，请刷新快照");
         String target = ref == null ? selector : refs.get(ref);
         if (target == null || target.isBlank()) throw new IllegalArgumentException("请提供元素编号或选择器");
@@ -200,7 +210,7 @@ final class BrowserSession implements AutoCloseable {
         return evaluate("(() => {const el=document.querySelector(" + quote(target)
                 + ");if(!el" + match + ") throw Error('元素已更改，请刷新快照');"
                 + "if(el.matches('input[type=password],input[type=file],[autocomplete=one-time-code],[autocomplete^=cc-]')) throw Error('需要人工接管');"
-                + body + ";return true})()");
+                + body + ";return true})()", ref == null ? null : snapshotUrl);
     }
     void navigate(String url) throws InterruptedException {
         awaitAssistant();

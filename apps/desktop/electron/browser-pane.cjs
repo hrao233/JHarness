@@ -5,6 +5,7 @@ const path = require('node:path');
 const { WebSocketServer, WebSocket } = require('ws');
 
 const TOOLBAR_HEIGHT = 48;
+const CAPTURE_ATTEMPT_MS = 1500;
 
 const commands = new Set([
   'Page.enable', 'Page.stopLoading', 'Page.getFrameTree', 'Page.createIsolatedWorld', 'Page.navigate',
@@ -26,14 +27,39 @@ function createBrowserPanes(window, register, notify) {
     if (!panes.has(id)) panes.set(id, { id, visible: false, active: false, takeover: false, preview: '' });
     return panes.get(id);
   }
-  async function capture(p) {
+  function withinCaptureTimeout(pending) {
+    let timer;
+    const timeout = new Promise(resolve => { timer = setTimeout(resolve, CAPTURE_ATTEMPT_MS); });
+    return Promise.race([pending, timeout]).finally(() => clearTimeout(timer));
+  }
+  function queueCapture(p, take) {
+    const pending = (p.capturing || Promise.resolve()).catch(() => {}).then(take);
+    p.capturing = pending;
+    const clear = () => { if (p.capturing === pending) p.capturing = null; };
+    pending.then(clear, clear);
+    return pending;
+  }
+  function capture(p) {
     if (!p.view || p.capturing || p.view.webContents.isDestroyed()) return;
-    p.capturing = true;
+    void queueCapture(p, async () => {
+      const image = await withinCaptureTimeout(p.view.webContents.capturePage(undefined, { stayHidden: true }));
+      if (image && !image.isEmpty()) p.preview = image.resize({ width: Math.min(900, image.getSize().width) }).toDataURL();
+    }).catch(() => { /* Preview capture is best-effort. */ });
+  }
+  async function captureHidden(wc) {
+    // Copy the current surface instead of asking CDP to produce a fresh frame in a hidden window.
+    const image = await withinCaptureTimeout(wc.capturePage(undefined, { stayHidden: true })).catch(() => undefined);
+    if (image && !image.isEmpty()) return image;
+    if (wc.isDestroyed()) throw Error('浏览器页面已关闭');
+
+    const frame = Promise.withResolvers();
+    wc.beginFrameSubscription(false, refreshed => { if (!refreshed.isEmpty()) frame.resolve(refreshed); });
     try {
-      const image = await p.view.webContents.capturePage(undefined, { stayHidden: true });
-      if (!image.isEmpty()) p.preview = image.resize({ width: Math.min(900, image.getSize().width) }).toDataURL();
-    } catch { /* Window closed during capture. */ }
-    finally { p.capturing = false; }
+      wc.invalidate();
+      return await withinCaptureTimeout(frame.promise);
+    } finally {
+      if (!wc.isDestroyed()) wc.endFrameSubscription();
+    }
   }
   function handleShortcuts(p, event, input) {
     if ((input.type !== 'keyDown' && input.type !== 'rawKeyDown') || input.isAutoRepeat) return false;
@@ -179,14 +205,14 @@ function createBrowserPanes(window, register, notify) {
             if (!Number.isSafeInteger(id) || !commands.has(message.method)) throw Error('Unsupported page command');
             const params = message.params || {};
             const wc = p.view.webContents;
-            const backgroundCapture = !p.visible && !p.detached && message.method === 'Page.captureScreenshot';
-            if (backgroundCapture) wc.beginFrameSubscription(false, () => {});
-            let result;
-            try {
-              const response = debug.sendCommand(message.method, params);
-              if (backgroundCapture) wc.invalidate();
-              result = await response;
-            } finally { if (backgroundCapture) wc.endFrameSubscription(); }
+            const result = message.method === 'Page.captureScreenshot' && !p.visible && !p.detached
+              ? await queueCapture(p, async () => {
+                const image = await captureHidden(wc);
+                const png = image?.toPNG();
+                if (!png?.length) throw Error('隐藏页面未在限时内返回有效 PNG 截图');
+                return { data: png.toString('base64') };
+              })
+              : await debug.sendCommand(message.method, params);
             if (message.method === 'Page.captureScreenshot' && result.data)
               p.preview = 'data:image/png;base64,' + result.data;
             send({ id, result });

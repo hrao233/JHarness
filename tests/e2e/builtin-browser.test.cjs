@@ -8,6 +8,7 @@ const { createInterface } = require('node:readline');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const { WebSocket } = require('ws');
 
 let searchForm;
 before(async () => {
@@ -18,7 +19,77 @@ before(async () => {
   searchForm = bundle.output[0].code;
 });
 
-for (const scenario of ['ask', 'durable', 'crash', 'cli', 'dev-server-ask', 'dev-server-durable']) test('browser workflow with ' + scenario,
+function assertPng(png) {
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.equal(png.toString('ascii', 12, 16), 'IHDR');
+  assert.ok(png.readUInt32BE(16) > 0 && png.readUInt32BE(20) > 0, 'PNG must have nonzero dimensions');
+  assert.equal(png.toString('ascii', png.length - 8, png.length - 4), 'IEND');
+}
+
+test('parking window returns consecutive PNGs when CDP surface capture stalls', { timeout: 30000 }, async t => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'jharness-browser-capture-'));
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<title>Hidden capture fixture</title><body style="background:#19553a"><h1>Capture me</h1></body>');
+  });
+  const host = spawn(require('electron'), ['tests/fixtures/browser-host/main.cjs', '--stall-surface-capture', temp],
+    { windowsHide: true });
+  const exited = once(host, 'exit');
+  let socket;
+  t.after(async () => {
+    socket?.terminate();
+    const kill = setTimeout(() => host.kill(), 3000);
+    await fs.writeFile(path.join(temp, 'stop-host'), '');
+    await exited;
+    clearTimeout(kill);
+    server.closeAllConnections();
+    server.close();
+    await fs.rm(temp, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const lines = createInterface({ input: host.stdout });
+  const endpoint = await Promise.race([
+    (async () => {
+      for await (const line of lines) if (line.startsWith('{"url":')) return JSON.parse(line).url;
+      throw Error('Browser host closed its output before registering the bridge');
+    })(),
+    exited.then(([code]) => { throw Error('Browser host exited before registering the bridge: ' + code); })
+  ]);
+  socket = new WebSocket(endpoint);
+  await once(socket, 'open', { signal: t.signal });
+  let id = 0;
+  async function send(method, params = {}) {
+    const reply = once(socket, 'message', { signal: AbortSignal.timeout(6000) })
+      .catch(error => { throw Error(method + ' did not return a response', { cause: error }); });
+    socket.send(JSON.stringify({ id: ++id, method, params }));
+    const response = JSON.parse((await reply)[0]);
+    assert.equal(response.id, id);
+    assert.equal(response.error, undefined, JSON.stringify(response.error));
+    return response.result;
+  }
+  // The fixture never lays out or detaches the browser pane.
+  const navigation = await send('Page.navigate', { url: 'http://127.0.0.1:' + server.address().port });
+  assert.equal(navigation.errorText, undefined);
+  const deadline = Date.now() + 5000;
+  while (!(await send('Runtime.evaluate', {
+    expression: 'document.readyState === "complete" && document.title === "Hidden capture fixture"'
+  })).result.value) {
+    assert.ok(Date.now() < deadline, 'Capture fixture did not finish loading');
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  for (let i = 0; i < 12; i++) {
+    if (i === 10) {
+      // Make the native copy return empty once so the frame refresh path runs.
+      await send('Runtime.evaluate', { expression: 'history.replaceState(null, "", "#empty-capture")' });
+    } else if (i === 11) {
+      await send('Runtime.evaluate', { expression: 'history.replaceState(null, "", location.pathname)' });
+    }
+    const { data } = await send('Page.captureScreenshot', { format: 'png', fromSurface: true });
+    assertPng(Buffer.from(data, 'base64'));
+  }
+});
+
+for (const scenario of ['hash', 'ask', 'durable', 'crash', 'cli', 'dev-server-ask', 'dev-server-durable']) test('browser workflow with ' + scenario,
   { timeout: scenario === 'crash' ? 240000 : 150000 }, async t => {
     const cli = scenario === 'cli';
     const installed = ['ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA'].some(key =>
@@ -29,7 +100,8 @@ for (const scenario of ['ask', 'durable', 'crash', 'cli', 'dev-server-ask', 'dev
       return t.skip('CLI fallback requires an installed Edge or Chrome');
     }
     const devServer = scenario.startsWith('dev-server-');
-    const permission = scenario === 'crash' ? 'durable' : scenario.replace('dev-server-', '');
+    const hash = scenario === 'hash';
+    const permission = scenario === 'crash' ? 'durable' : hash ? 'ask' : scenario.replace('dev-server-', '');
     const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'jharness-browser-'));
     const projectId = randomUUID(), sessionId = randomUUID(), runId = randomUUID();
     const requests = [], approvals = [], steps = [];
@@ -47,6 +119,15 @@ for (const scenario of ['ask', 'durable', 'crash', 'cli', 'dev-server-ask', 'dev
       }).listen(Number(process.argv[2]), process.argv[3], () => console.log('Fixture listening'));`);
     }
     const server = createServer(async (req, res) => {
+      if (req.url === '/slides') {
+        res.writeHead(200, { 'content-type': 'text/html;charset=utf-8' });
+        return res.end(`<title>Slide 1</title><a href="#2">Next slide</a><h1>Slide 1</h1>
+          <script>
+            addEventListener('hashchange', () => {
+              document.querySelector('h1').textContent = document.title = 'Slide ' + location.hash.slice(1);
+            });
+          </script>`);
+      }
       if (req.url === '/fixture') {
         res.writeHead(200, { 'content-type': 'text/html;charset=utf-8' });
         return res.end('<title>Form fixture</title><main></main><script src="/search-form.js"></script>'
@@ -82,6 +163,14 @@ for (const scenario of ['ask', 'durable', 'crash', 'cli', 'dev-server-ask', 'dev
         ['browser_navigate', { url: 'https://denied.invalid/retry' }]
       ] : [['browser_task', { task: 'Submit the fixture form and verify it', start_url: origin + '/fixture' }]];
       let step = plan[results.length];
+      if (hash) {
+        const workflow = child ? [
+          ['browser_snapshot', {}], ['browser_click', { ref: 1 }],
+          ['browser_click', { ref: 1 }], ['browser_snapshot', {}],
+          ['browser_screenshot', {}], ['browser_screenshot', {}], ['browser_screenshot', {}]
+        ] : [['browser_task', { task: 'Advance to slide 2 and capture it', start_url: origin + '/slides#1' }]];
+        step = workflow[results.length];
+      }
       if (devServer) {
         const id = !child && results[0]?.content.match(/process_id: (bg_\w+)/)?.[1];
         const workflow = child ? [
@@ -206,6 +295,32 @@ for (const scenario of ['ask', 'durable', 'crash', 'cli', 'dev-server-ask', 'dev
     await call('chat', { projectId, sessionId, projectPath:temp, runId, permission, provider:'compatible',
       model:'fixture', key:'fixture', baseUrl:origin + '/v1', message:'Verify form in browser' });
     await done;
+    if (hash) {
+      const output = requests.findLast(r => r.tools?.some(tool => tool.function.name === 'browser_task'))
+        .messages.findLast(m => m.role === 'tool').content;
+      assert.doesNotMatch(output, /浏览器任务未完成|页面已更改/, output);
+      const results = requests.findLast(r => r.tools?.some(tool => tool.function.name === 'browser_snapshot'))
+        .messages.filter(m => m.role === 'tool').map(m => m.content);
+      assert.equal(JSON.parse(results[0]).url, origin + '/slides#1');
+      assert.equal(results[1], '已点击');
+      assert.match(results[2], /元素编号已失效/);
+      assert.equal(JSON.parse(results[3]).url, origin + '/slides#2');
+      assert.equal(JSON.parse(results[3]).title, 'Slide 2');
+      for (let i = 4; i < 7; i++) assert.equal(JSON.parse(results[i]).length, i - 3);
+      const facts = JSON.parse(output.split('[BROWSER_HOST_FACTS]').at(-1));
+      assert.equal(facts.finalUrl, origin + '/slides#2');
+      assert.equal(facts.finalTitle, 'Slide 2');
+      assert.deepEqual(facts.visitedOrigins, [origin]);
+      assert.deepEqual(approvals.map(a => a.operation), ['browser_origin']);
+      assert.equal(facts.screenshotArtifacts.length, 4);
+      for (const entry of facts.screenshotArtifacts) {
+        const stored = await call('taskArtifact', { projectId, sessionId, artifactId: entry.artifactId });
+        const png = await fs.readFile(stored.filePath);
+        assertPng(png);
+        assert.equal(createHash('sha256').update(png).digest('hex'), entry.sha256);
+      }
+      return;
+    }
     if (devServer) {
       const results = requests.findLast(r => r.tools?.some(tool => tool.function.name === 'browser_task'))
         .messages.filter(m => m.role === 'tool').map(m => m.content);
@@ -286,7 +401,7 @@ for (const scenario of ['ask', 'durable', 'crash', 'cli', 'dev-server-ask', 'dev
       assert.ok(artifacts.some(a => a.id === entry.artifactId));
       const stored = await call('taskArtifact', { projectId, sessionId, artifactId: entry.artifactId });
       const png = await fs.readFile(stored.filePath);
-      assert.equal(png.readUInt32BE(0), 0x89504e47);
+      assertPng(png);
       assert.equal(createHash('sha256').update(png).digest('hex'), entry.sha256);
     }
   });

@@ -210,6 +210,10 @@ public final class ConversationRuntime implements AutoCloseable {
             var live = runs.get(runId);
             return live != null ? live.permission : permission;
         };
+        ApprovedOperation operationGate = (operation, path, before, after, deniedMessage, action) ->
+                "full".equals(activePermission.get())
+                        ? action.get()
+                        : requireApproval.run(operation, path, before, after, deniedMessage, action);
         var review = request.writeReviews().apply(request.task());
         var writeGate = new ApprovedOperation() {
             @Override
@@ -263,12 +267,12 @@ public final class ConversationRuntime implements AutoCloseable {
         };
         Running running = null;
         try {
-            var tools = new ConversationToolkit(request, this, reports, writeGate, requireApproval,
+            var tools = new ConversationToolkit(request, this, reports, writeGate, operationGate,
                     () -> runId, activePermission, (tool, project) -> PluginToolApproval.forMode(tool, "ask",
                             (operation, path, before, after, denied, action) -> "full".equals(activePermission.get())
                                     ? action.get() : requireApproval.run(operation, path, before, after, denied, action)),
                     listener);
-            var assembled = tools.build(listener, ignored -> {}, () -> runId, writeGate, requireApproval);
+            var assembled = tools.build(listener, ignored -> {}, () -> runId, writeGate, operationGate);
             var agent = assembled.agent();
             var events = assembled.events();
             var execContext = withSubagentDefaults(request.context());

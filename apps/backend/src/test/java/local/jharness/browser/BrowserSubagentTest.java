@@ -63,6 +63,58 @@ class BrowserSubagentTest {
     @Test void textOnlyModel() throws Exception { exercise(false,false); }
     @Test void retryWithoutImage() throws Exception { exercise(true,true); }
 
+    @Test void fragmentRoutesUseTheFullUrlAndInvalidateOldReferences() throws Exception {
+        String origin = "https://slides.example:8443";
+        String base = origin + "/slides?q=%23";
+        var frame = new AtomicReference<>(Map.of("id","main","url",base,"urlFragment","#1"));
+        var location = new AtomicReference<>(base + "#1");
+        var cdp = mock(CdpClient.class);
+        when(cdp.connected()).thenReturn(true);
+        when(cdp.send(eq("Page.getFrameTree"),anyMap())).thenAnswer(call ->
+                node(Map.of("frameTree",Map.of("frame",frame.get()))));
+        when(cdp.send(eq("Page.createIsolatedWorld"),anyMap())).thenReturn(node(Map.of("executionContextId",1)));
+        when(cdp.send(eq("Runtime.evaluate"),anyMap())).thenAnswer(call -> {
+            Map<String,Object> params = call.getArgument(1);
+            String expression = (String) params.get("expression");
+            assertTrue(expression.contains("location.href !== " + BrowserSession.quote(location.get()) + ")"), expression);
+            return node(Map.of("result",Map.of("value",Map.of("url",location.get(),"title","Slides",
+                    "elements",List.of(Map.of("ref",1,"selector","#next"))))));
+        });
+        String png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+kv1sAAAAASUVORK5CYII=";
+        var screenshotParams = Map.of("format","png","fromSurface",true);
+        when(cdp.send("Page.captureScreenshot",screenshotParams)).thenReturn(node(Map.of("data",png)));
+        var policy = new BrowserOriginPolicy(false,Set.of(origin),Set.of(),(o,u) -> fail(u));
+        var reports = new TaskReportStore(workspace);
+        try (var registry = new BrowserHostRegistry(workspace)) {
+            registry.host("project").client = cdp;
+            try (var s = new BrowserSession(registry,"project","session","run",policy,reports,e -> {})) {
+                assertEquals(base + "#1",s.snapshot().path("url").asText());
+                s.element(1,null,"el.click()");
+                frame.set(Map.of("id","main","url",base,"urlFragment","#2"));
+                location.set(base + "#2");
+                assertThrows(IllegalArgumentException.class,() -> s.element(1,null,"el.click()"));
+                assertEquals(base + "#2",s.snapshot().path("url").asText());
+                assertEquals(png,s.screenshot());
+                assertEquals(List.of(origin),s.facts.report().get("visitedOrigins"));
+                assertEquals(base + "#2",s.facts.report().get("finalUrl"));
+
+                when(cdp.send("Page.captureScreenshot",screenshotParams)).thenAnswer(call -> {
+                    frame.set(Map.of("id","main","url",base,"urlFragment","#3"));
+                    return node(Map.of("data",png));
+                });
+                assertEquals("截图期间页面已更改",assertThrows(IllegalStateException.class,s::screenshot).getMessage());
+                assertEquals(1,((List<?>) s.facts.report().get("screenshotArtifacts")).size());
+
+                frame.set(Map.of("id","main","url",base + "#slide#2","urlFragment","#slide#2"));
+                assertEquals(base + "#slide#2",s.url());
+                frame.set(Map.of("id","main","url",base,"urlFragment","#"));
+                assertEquals(base + "#",s.url());
+                frame.set(Map.of("id","main","url",base));
+                assertEquals(base,s.url());
+            }
+        }
+    }
+
     @Test void thirdPartyFrameIsBlockedSilentlyAndCanStillBeApprovedAtTopLevel() throws Exception {
         var cdp = mock(CdpClient.class);
         var listener = new AtomicReference<BiConsumer<String,JsonNode>>();

@@ -134,6 +134,21 @@ function registerIpcProject({ handleMain, getWin, settings, call, changeProject,
       return { id, label: label(part), ...part };
     });
   });
+  handleMain('jh:attachment-paths', async (_, projectId, filePaths) => {
+    const project = settings().projects.find(item => item.id === projectId);
+    if (!project) throw new Error('请先打开项目。');
+    if (!Array.isArray(filePaths) || !filePaths.length) return [];
+    const normalized = filePaths.map(item => String(item || '').trim()).filter(Boolean);
+    if (!normalized.length) return [];
+    if (normalized.length > 8) throw new Error('每次最多拖入 8 项。');
+    const parts = await Promise.all(normalized.map(target => importAttachment(target, 'auto', project.directory)));
+    return parts.map(({ text, image, mime, ...part }) => {
+      if (attachments.size >= 16) attachments.delete(attachments.keys().next().value);
+      const id = randomUUID();
+      attachments.set(id, { projectId, text, image, mime, ...part });
+      return { id, label: label(part), ...part };
+    });
+  });
   handleMain('jh:project-parts', async (_, projectId) => {
     const project = settings().projects.find(item => item.id === projectId);
     if (!project) return [];

@@ -515,7 +515,9 @@ public final class Backend {
         synchronized (executionLock) {
             if (rerunningSessions.containsKey(key) || rerunningSessions.containsValue(run))
                 throw new IllegalStateException("正在本地重跑命令，请稍后再试。");
-            boolean queue = method.equals("chat") && "durable".equals(params.path("permission").asText());
+            boolean queue = method.equals("chat")
+                    && (params.path("durable").asBoolean(false)
+                            || "durable".equals(params.path("permission").asText()));
             for (var active : executingSessions.entrySet()) {
                 if (active.getValue().equals(key) && !(queue && durableRuns.contains(active.getKey()))
                         && !(method.equals("resumeTask") && durableConversations.waitingInQueue(active.getKey())))
@@ -563,8 +565,9 @@ public final class Backend {
 
     private boolean startChat(JsonNode params) throws Exception {
         String permission = params.path("permission").asText("assist");
+        boolean durable = params.path("durable").asBoolean(false) || "durable".equals(permission);
         var request = request(params, permission, true);
-        if (permission.equals("durable")) durableConversations.submit(request);
+        if (durable) durableConversations.submit(request);
         else conversations.start(request);
         return true;
     }

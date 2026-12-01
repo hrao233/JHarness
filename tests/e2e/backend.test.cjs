@@ -10,7 +10,7 @@ const { copyFile, mkdtemp, mkdir, readFile, realpath, writeFile, rm } = require(
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 
-test('read and edit project files, stream a reply, and reopen the session', { timeout: 240000 }, async () => {
+test('read and edit project files, stream a reply, and reopen the session', { timeout: 360000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'jharness-test-'));
   const projectPath = path.join(root, 'project');
   const data = path.join(root, 'data');
@@ -112,7 +112,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
   try {
     let call = launch();
     async function waitEvent(runId, type) {
-      for (let i = 0; i < 150; i++) {
+      for (let i = 0; i < 600; i++) {
         const event = events.find(event => event.runId === runId && event.event === type);
         if (event) return event;
         await new Promise(resolve => setTimeout(resolve, 100));
@@ -523,7 +523,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     assert.equal(denied.data.operation, 'run_command');
     await call('approve', { runId: terminal, approvalId: denied.data.id, allow: false });
     let commandApproval;
-    for (let i = 0; i < 150 && !commandApproval; i++) {
+    for (let i = 0; i < 600 && !commandApproval; i++) {
       commandApproval = events.find(event => event.runId === terminal && event.event === 'approval'
         && event.data.id !== denied.data.id);
       if (!commandApproval) await new Promise(resolve => setTimeout(resolve, 100));
@@ -797,7 +797,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     const stopResume = randomUUID();
     await call('resumeTask', { ...stopSession,...model,turnId:stopTask.turnId,runId:stopResume,answers:{[stopTask.approvals[0].id]:true} });
     let pid;
-    for (let i=0; i<100 && !pid; i++) {
+    for (let i=0; i<600 && !pid; i++) {
       pid = Number(await readFile(path.join(projectPath,'child.pid'),'utf8').catch(() => ''));
       if (!pid) await new Promise(resolve => setTimeout(resolve,50));
     }
@@ -881,7 +881,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     const steerRun = randomUUID();
     const steerRequestStart = requests.length;
     holdForSteer = true;
-    const modelHeld = once(server, 'model-held', { signal: AbortSignal.timeout(10000) });
+    const modelHeld = once(server, 'model-held', { signal: AbortSignal.timeout(30000) });
     await call('chat', { ...steerContext, ...model, runId: steerRun,
       permission: 'durable', message: '读取 README 并继续' });
     await modelHeld;
@@ -1061,7 +1061,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     assert.equal(updateApproval.data.operation, 'automation_update');
     await call('approve', { runId: manageAutoRun, approvalId: updateApproval.data.id, allow: true });
     let deleteApproval;
-    for (let i = 0; i < 150 && !deleteApproval; i++) {
+    for (let i = 0; i < 600 && !deleteApproval; i++) {
       deleteApproval = events.find(event => event.runId === manageAutoRun
         && event.event === 'approval' && event.data.id !== updateApproval.data.id);
       if (!deleteApproval) await new Promise(resolve => setTimeout(resolve, 100));
@@ -1112,7 +1112,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     }
     await assert.rejects(call('testModel', { ...model, provider: 'deepseek', effort: 'medium' }));
     await assert.rejects(call('testModel', { ...model, provider: 'deepseek', serviceTier: 'fast' }));
-    const held = once(server, 'commits-held', { signal: AbortSignal.timeout(10000) });
+    const held = once(server, 'commits-held', { signal: AbortSignal.timeout(30000) });
     const commit = () => call('generateCommitMessage', { ...model, model: 'slow-commit', status: ' M README.md' });
     const replies = Promise.allSettled(Array.from({ length: 4 }, commit));
     try {

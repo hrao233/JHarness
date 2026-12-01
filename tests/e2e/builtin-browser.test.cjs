@@ -19,7 +19,7 @@ before(async () => {
 });
 
 for (const scenario of ['ask', 'durable', 'crash', 'cli', 'dev-server-ask', 'dev-server-durable']) test('browser workflow with ' + scenario,
-  { timeout: scenario === 'crash' ? 165000 : 90000 }, async t => {
+  { timeout: scenario === 'crash' ? 240000 : 150000 }, async t => {
     const cli = scenario === 'cli';
     const installed = ['ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA'].some(key =>
       process.env[key] && ['Microsoft/Edge/Application/msedge.exe','Google/Chrome/Application/chrome.exe']

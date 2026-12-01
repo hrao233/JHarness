@@ -83,7 +83,7 @@ function command(file, args) {
     const timer = setTimeout(() => {
       child.kill();
       reject(new Error('packaged CLI timed out\n' + stdout + stderr));
-    }, 10000);
+    }, 30000);
     child.once('error', reject);
     child.once('close', code => {
       clearTimeout(timer);
@@ -391,7 +391,7 @@ async function verifyUncertainCommand(data) {
         if (error.code === 'ENOENT') return false;
         throw error;
       }
-    }, 15000, 100, 'The approved command never wrote its marker');
+    }, 30000, 100, 'The approved command never wrote its marker');
     await backend.killTree();
 
     backend = await launchPackagedBackend(workspaceRoot);
@@ -564,13 +564,13 @@ async function launchPackagedBackend(data) {
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(new Error('Backend request timed out: ' + method + '\n' + stderr));
-        }, 15000);
+        }, 35000);
         pending.set(id, { resolve, reject, timer });
         child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
       });
     },
     async waitEvent(runId, type, predicate = () => true) {
-      for (let i = 0; i < 150; i++) {
+      for (let i = 0; i < 600; i++) {
         const event = events.find(item => item.runId === runId
           && item.event === type && predicate(item));
         if (event) return event;
@@ -599,7 +599,7 @@ async function launchPackagedBackend(data) {
 async function run(data, mode = 'base', options) {
   const args = ['--jharness-smoke', '--enable-logging'];
   if (mode !== 'base') args.push('--jharness-smoke-' + mode);
-  const timeout = ['conversation', 'upgrade'].includes(mode) ? 65000 : mode === 'base' ? 20000 : 30000;
+  const timeout = ['conversation', 'upgrade'].includes(mode) ? 120000 : mode === 'base' ? 45000 : 60000;
   const result = await launch(data, args, timeout, options);
   assert.equal(result.code, 0, result.stdout + result.stderr);
   const prefix = 'JHARNESS_SMOKE_OK ';

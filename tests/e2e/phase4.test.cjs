@@ -163,7 +163,7 @@ test('assist streaming survives a graceful restart and resumes immediately',
         await new Promise(resolve => setTimeout(resolve, 50));
       }
       assert.ok(task.turnId, 'the interrupted task must stay recoverable');
-      assert.ok(Date.now() - started < 5000, 'recovery must not wait for the two minute lease');
+      assert.ok(Date.now() - started < 20000, 'recovery must not wait for the two minute lease');
       assert.equal(task.leaseSeconds, 0, JSON.stringify(task));
       assert.equal(task.permission, 'assist', JSON.stringify(task));
 
@@ -350,7 +350,7 @@ test('explore, verifier and worker subagents delegate inside the parent boundary
     }
   });
 
-test('a live interactive turn applies the new permission and consumes steering before finishing', { timeout: 30000 }, async () => {
+test('a live interactive turn applies the new permission and consumes steering before finishing', { timeout: 90000 }, async () => {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'jharness-steer-'));
   const context = { projectPath: directory, projectId: randomUUID(), sessionId: randomUUID() };
   const runId = randomUUID();

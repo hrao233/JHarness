@@ -14,7 +14,7 @@
     "verify:release": "node packaging/windows/verify-release.cjs",
     "test:packaged-upgrade": "node tests/packaged-app/smoke.cjs --upgrade",
     "test:packaged-recovery": "node tests/packaged-app/smoke.cjs --recovery",
-    "test": "node --test apps/desktop/test/*.test.cjs tests/e2e/*.test.cjs tests/budgets/*.test.cjs",
+    "test": "node --test --test-concurrency=2 apps/desktop/test/*.test.cjs tests/e2e/*.test.cjs tests/budgets/*.test.cjs",
     "check:budgets": "node --test tests/budgets/*.test.cjs"
   },
   "dependencies": {

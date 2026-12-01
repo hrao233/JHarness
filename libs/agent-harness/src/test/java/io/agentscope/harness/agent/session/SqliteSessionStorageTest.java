@@ -139,6 +139,17 @@ class SqliteSessionStorageTest {
     }
 
     @Test
+    void reservedEmptyDatabaseFileReadsAsEmptyUntilFirstWriterInitializesSchema() throws Exception {
+        Files.createFile(directory.resolve("journal.sqlite3"));
+        var storage = new SqliteSessionStorage(directory);
+        assertNull(storage.read("session"));
+        assertTrue(storage.readAll(List.of("session")).isEmpty());
+        assertTrue(storage.listPaths("").isEmpty());
+        assertTrue(storage.compareAndSet("session", 0, new byte[] {7}));
+        assertArrayEquals(new byte[] {7}, storage.read("session").bytes());
+    }
+
+    @Test
     @EnabledOnOs(OS.WINDOWS)
     void localStorageOnWindowsUsesTheTransactionalBackendAndRetainsPathGuards() {
         var storage = new LocalSessionStorage(directory);

@@ -33,31 +33,41 @@ import org.sqlite.SQLiteConfig;
 
 /** Windows local journal storage, using atomic SQL writes and synchronous rollback journals. */
 final class SqliteSessionStorage implements AtomicSessionStorage {
+    private static final int BUSY_TIMEOUT_MS = 60_000;
     private final Path database;
+    private volatile boolean schemaReady;
 
     SqliteSessionStorage(Path root) {
         this.database = root.resolve("journal.sqlite3");
     }
 
-    private Connection connect() throws SQLException, IOException {
+    private Connection connect(boolean write) throws SQLException, IOException {
         for (String suffix : List.of("", "-journal", "-wal", "-shm")) {
             if (Files.isSymbolicLink(database.resolveSibling(database.getFileName() + suffix)))
                 throw new SessionLogException("Journal symlink paths are not supported");
         }
-        Files.createDirectories(database.getParent());
-        // The JDBC driver probes a missing database with createNewFile/delete. Reserve the
-        // empty file atomically first so concurrent initial opens cannot delete another's file.
-        try {
-            Files.createFile(database);
-        } catch (FileAlreadyExistsException alreadyCreated) {
-            // Another writer owns initialization; SQLite serializes its schema transaction.
-        }
         var config = new SQLiteConfig();
-        config.setBusyTimeout(10_000);
-        config.setJournalMode(SQLiteConfig.JournalMode.DELETE);
+        config.setBusyTimeout(BUSY_TIMEOUT_MS);
+        if (!write) {
+            return DriverManager.getConnection("jdbc:sqlite:" + database, config.toProperties());
+        }
+        boolean ensureSchema = !schemaReady || !Files.exists(database);
+        if (ensureSchema) {
+            schemaReady = false;
+            Files.createDirectories(database.getParent());
+            // The JDBC driver probes a missing database with createNewFile/delete. Reserve the
+            // empty file atomically first so concurrent initial opens cannot delete another's file.
+            try {
+                Files.createFile(database);
+            } catch (FileAlreadyExistsException alreadyCreated) {
+                // Another writer owns initialization; SQLite serializes its schema transaction.
+            }
+            config.setJournalMode(SQLiteConfig.JournalMode.DELETE);
+        }
         config.setSynchronous(SQLiteConfig.SynchronousMode.FULL);
         Connection connection =
                 DriverManager.getConnection("jdbc:sqlite:" + database, config.toProperties());
+        if (!ensureSchema) return connection;
         try {
             try (var statement = connection.createStatement()) {
                 statement.execute("PRAGMA synchronous=EXTRA");
@@ -65,6 +75,7 @@ final class SqliteSessionStorage implements AtomicSessionStorage {
                         "CREATE TABLE IF NOT EXISTS session_objects (path TEXT PRIMARY KEY, version"
                                 + " INTEGER NOT NULL CHECK(version > 0), payload BLOB NOT NULL)");
             }
+            schemaReady = true;
             return connection;
         } catch (SQLException error) {
             try {
@@ -76,10 +87,15 @@ final class SqliteSessionStorage implements AtomicSessionStorage {
         }
     }
 
+    private static boolean isUninitializedTable(SQLException error) {
+        String message = error.getMessage();
+        return message != null && message.contains("no such table: session_objects");
+    }
+
     @Override
     public Value read(String path) {
         if (!Files.exists(database)) return null;
-        try (var connection = connect();
+        try (var connection = connect(false);
                 var statement =
                         connection.prepareStatement(
                                 "SELECT version, payload FROM session_objects WHERE path = ?")) {
@@ -87,7 +103,10 @@ final class SqliteSessionStorage implements AtomicSessionStorage {
             try (var result = statement.executeQuery()) {
                 return result.next() ? new Value(result.getLong(1), result.getBytes(2)) : null;
             }
-        } catch (SQLException | IOException error) {
+        } catch (SQLException error) {
+            if (isUninitializedTable(error)) return null;
+            throw new SessionLogException("Journal read failed: " + database, error);
+        } catch (IOException error) {
             throw new SessionLogException("Journal read failed: " + database, error);
         }
     }
@@ -97,7 +116,7 @@ final class SqliteSessionStorage implements AtomicSessionStorage {
         if (paths.isEmpty() || !Files.exists(database)) return Map.of();
         // One connection for the whole batch: replay walks hundreds of segments, and per-read
         // connection setup dominates that traversal on Windows.
-        try (var connection = connect();
+        try (var connection = connect(false);
                 var statement =
                         connection.prepareStatement(
                                 "SELECT path, version, payload FROM session_objects WHERE path"
@@ -111,7 +130,10 @@ final class SqliteSessionStorage implements AtomicSessionStorage {
                 }
             }
             return Map.copyOf(batch);
-        } catch (SQLException | IOException error) {
+        } catch (SQLException error) {
+            if (isUninitializedTable(error)) return Map.of();
+            throw new SessionLogException("Journal batch read failed: " + database, error);
+        } catch (IOException error) {
             throw new SessionLogException("Journal batch read failed: " + database, error);
         }
     }
@@ -119,7 +141,7 @@ final class SqliteSessionStorage implements AtomicSessionStorage {
     @Override
     public List<String> listPaths(String prefix) {
         if (!Files.exists(database)) return List.of();
-        try (var connection = connect();
+        try (var connection = connect(false);
                 var statement =
                         connection.prepareStatement(
                                 "SELECT path FROM session_objects WHERE substr(path, 1, length(?))"
@@ -131,7 +153,10 @@ final class SqliteSessionStorage implements AtomicSessionStorage {
                 while (result.next()) paths.add(result.getString(1));
                 return List.copyOf(paths);
             }
-        } catch (SQLException | IOException error) {
+        } catch (SQLException error) {
+            if (isUninitializedTable(error)) return List.of();
+            throw new SessionLogException("Journal discovery failed: " + database, error);
+        } catch (IOException error) {
             throw new SessionLogException("Journal discovery failed: " + database, error);
         }
     }
@@ -148,19 +173,28 @@ final class SqliteSessionStorage implements AtomicSessionStorage {
                                 + " ON CONFLICT(path) DO NOTHING"
                         : "UPDATE session_objects SET version = version + 1, payload = ?"
                                 + " WHERE path = ? AND version = ?";
-        try (var connection = connect();
-                var statement = connection.prepareStatement(sql)) {
-            if (expected == 0) {
-                statement.setString(1, path);
-                statement.setBytes(2, bytes);
-            } else {
-                statement.setBytes(1, bytes);
-                statement.setString(2, path);
-                statement.setLong(3, expected);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try (var connection = connect(true);
+                    var statement = connection.prepareStatement(sql)) {
+                if (expected == 0) {
+                    statement.setString(1, path);
+                    statement.setBytes(2, bytes);
+                } else {
+                    statement.setBytes(1, bytes);
+                    statement.setString(2, path);
+                    statement.setLong(3, expected);
+                }
+                return statement.executeUpdate() == 1;
+            } catch (SQLException error) {
+                if (attempt == 0 && isUninitializedTable(error)) {
+                    schemaReady = false;
+                    continue;
+                }
+                throw new SessionLogException("Journal CAS failed: " + database, error);
+            } catch (IOException error) {
+                throw new SessionLogException("Journal CAS failed: " + database, error);
             }
-            return statement.executeUpdate() == 1;
-        } catch (SQLException | IOException error) {
-            throw new SessionLogException("Journal CAS failed: " + database, error);
         }
+        throw new SessionLogException("Journal CAS failed: " + database);
     }
 }

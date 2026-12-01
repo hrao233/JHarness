@@ -206,11 +206,17 @@ final class ProjectSubagents {
                 new SubagentEntry("worker", workerDecl.getDescription(), worker, workerDecl));
         var manager = new DefaultAgentManager(entries, null);
         var spawn = new AgentSpawnTool(manager, null, 0);
-        spawn.setMaxConcurrentAgents(MAX_CONCURRENT_SUBAGENTS);
+        spawn.setMaxConcurrentAgents(concurrentLimit(request.context()));
         spawn.setSubagentCleanup(resources::release);
         toolkit.registerTool(spawn);
         if (effective.onSpawn() != null) effective.onSpawn().accept(spawn);
         return spawn;
+    }
+
+    static int concurrentLimit(io.agentscope.core.agent.RuntimeContext context) {
+        Object configured = context.get("jharness.subagentLimit");
+        int limit = configured instanceof Number number ? number.intValue() : MAX_CONCURRENT_SUBAGENTS;
+        return Math.max(1, Math.min(8, limit));
     }
 
     /**

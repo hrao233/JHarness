@@ -908,7 +908,7 @@ function App() {
       project={project} session={session} bookmarks={bookmarks} openChat={openChat} removeBookmark={removeBookmark}
       copy={copy} addPart={part => appendParts([part])} busy={!!run} api={api} errorText={errText}
       onWorktreesChanged={worktreesChanged} openWorktree={target => select(target, target.sessions[0])}/>}
-    {showSettings && <ModelSettings models={data.models} defaultModelId={data.defaultModelId} auxModelId={data.auxModelId} selectedId={model?.id}
+    {showSettings && <ModelSettings limit={data.subagentLimit || 4} onLimit={state => setData(state)} models={data.models} defaultModelId={data.defaultModelId} auxModelId={data.auxModelId} selectedId={model?.id}
       close={() => setShowSettings(false)} onSave={({ savedModelId, ...state }) => {
         setData(state);
         setModelId(savedModelId);
@@ -925,7 +925,15 @@ function modelForm(value, defaultModelId) {
       || ['minimal', 'low', 'medium', 'high', 'xhigh'] };
 }
 
-function ModelSettings({ models, defaultModelId, auxModelId, selectedId, close, onSave }) {
+function ModelSettings({ models, defaultModelId, auxModelId, selectedId, close, onSave, limit, onLimit }) {
+  const [limitValue, setLimitValue] = useState(String(limit));
+  async function saveLimit() {
+    try {
+      const state = await api.setSubagentLimit(Number(limitValue));
+      onLimit(state);
+      setLimitValue(String(state.subagentLimit));
+    } catch (error) { setFailed(true); setStatus(errText(error)); }
+  }
   const [auxId, setAuxId] = useState(auxModelId || '');
   const [form, setForm] = useState(() => modelForm(models.find(value => value.id === selectedId), defaultModelId));
   const [status, setStatus] = useState('');
@@ -966,6 +974,9 @@ function ModelSettings({ models, defaultModelId, auxModelId, selectedId, close, 
 
   return <dialog ref={panel} className="dialog" onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
     <div className="dialog-head"><h2>模型设置</h2><button aria-label="关闭" disabled={busy} onClick={close}><X size={18}/></button></div>
+    <div><label>子代理并发上限（1–8）
+      <input type="number" min="1" max="8" value={limitValue} onChange={event => setLimitValue(event.target.value)}/>
+    </label><button type="button" className="secondary" onClick={saveLimit}>保存并发上限</button></div>
     <form onSubmit={event => { event.preventDefault(); void execute(true); }}>
       {!!models.length && <label>配置<select value={form.id} disabled={busy} onChange={event => {
         const id = event.target.value;

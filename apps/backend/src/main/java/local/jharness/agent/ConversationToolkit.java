@@ -114,7 +114,10 @@ final class ConversationToolkit {
             throws Exception {
         ProjectSubagents.register(toolkit, request, gates);
         var builder = HarnessAgent.builder().name("JHarness").agentId(ConversationRuntime.AGENT_ID)
-                .sysPrompt(request.permission().equals("create") ? PROMPT + PluginInstaller.INSTRUCTIONS : PROMPT).model(request.model()).workspace(request.workspace())
+                .sysPrompt((request.permission().equals("create") ? PROMPT + PluginInstaller.INSTRUCTIONS : PROMPT)
+                        .replace("同一时刻最多 4 个子代理运行",
+                                "同一时刻最多 " + ProjectSubagents.concurrentLimit(request.context()) + " 个子代理运行"))
+                .model(request.model()).workspace(request.workspace())
                 .filesystem(new LocalFilesystemSpec()
                         .project(request.project())
                         .isolationScope(IsolationScope.GLOBAL)

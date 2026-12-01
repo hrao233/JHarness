@@ -1,4 +1,4 @@
-function registerConversationIpc({ handleMain, call, context, settings, conversationModel, activeRuns, changeSession, taskSessions, attachments, projectParts, label }) {
+function registerConversationIpc({ handleMain, call, context, settings, conversationModel, activeRuns, changeSession, taskSessions, attachments, projectParts, label, subagentLimit }) {
   handleMain('jh:chat', async (_, projectId, sessionId, message, runId, options = {}) => {
     const selected = context(projectId, sessionId);
     const { model, effort, fast } = conversationModel(options);
@@ -22,7 +22,7 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
         return { label: label(item), text: item.text, image: item.image, mime: item.mime, kind: item.kind };
       });
       const autoMemory = settings().projects.find(item => item.id === projectId).autoMemory === true;
-      await call('chat', { ...selected, ...model, message, runId, parts, permission, effort, autoMemory,
+      await call('chat', { ...selected, ...model, message, runId, parts, permission, effort, autoMemory, subagentLimit: subagentLimit(settings(), settings().projects.find(item => item.id === projectId)),
         serviceTier: fast ? model.fastTier : '' });
       const title = changeSession(projectId, sessionId, session => {
         if (session.title === '新会话') session.title = message.trim().replace(/\s+/g, ' ').slice(0, 40);
@@ -60,7 +60,7 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
     activeRuns.add(runId);
     try {
       await call('chat', { ...selected, ...model, message, runId, parts: [], permission: 'durable', effort,
-        autoMemory, serviceTier: fast ? model.fastTier : '' });
+        autoMemory, subagentLimit: subagentLimit(settings(), settings().projects.find(item => item.id === projectId)), serviceTier: fast ? model.fastTier : '' });
       changeSession(projectId, sessionId, session => {
         if (session.title === '新会话') session.title = message.trim().replace(/\s+/g, ' ').slice(0, 40);
         Object.assign(session, { modelId: options.modelId || '', effort, fast, permission: 'durable', updatedAt: Date.now() });
@@ -81,7 +81,7 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
     const autoMemory = settings().projects.find(item => item.id === projectId).autoMemory === true;
     activeRuns.add(runId);
     try {
-      const result = await call('resumeTask', { ...selected, ...model, permission: options.permission, turnId, runId, answers, effort, autoMemory,
+      const result = await call('resumeTask', { ...selected, ...model, permission: options.permission, turnId, runId, answers, effort, autoMemory, subagentLimit: subagentLimit(settings(), settings().projects.find(item => item.id === projectId)),
         serviceTier: fast ? model.fastTier : '' });
       if (result && options.permission) changeSession(projectId, sessionId, session => { session.permission = options.permission; });
       return result;
@@ -98,7 +98,12 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
       throw new Error('审批选择无效。');
     }
     if (!outcomes || typeof outcomes !== 'object' || Array.isArray(outcomes)
-      || Object.values(outcomes).some(outcome => !['success', 'error'].includes(outcome))) {
+      || Object.values(outcomes).some(outcome => {
+        if (typeof outcome === 'string') return !['success', 'error'].includes(outcome);
+        return !outcome || typeof outcome !== 'object' || Array.isArray(outcome)
+          || !['success', 'error'].includes(outcome.status) || typeof outcome.note !== 'string'
+          || outcome.note.length > 1000 || Object.keys(outcome).some(key => !['status', 'note'].includes(key));
+      })) {
       throw new Error('请逐项确认工具操作的核对结果。');
     }
     const { model, effort, fast } = conversationModel(options);
@@ -106,7 +111,7 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
     activeRuns.add(runId);
     try {
       const result = await call('reconcileTask', { ...selected, ...model, permission: options.permission, turnId, runId, answers, outcomes,
-        effort, autoMemory, serviceTier: fast ? model.fastTier : '' });
+        effort, autoMemory, subagentLimit: subagentLimit(settings(), settings().projects.find(item => item.id === projectId)), serviceTier: fast ? model.fastTier : '' });
       if (result && options.permission) changeSession(projectId, sessionId, session => { session.permission = options.permission; });
       return result;
     } catch (error) {
@@ -116,6 +121,7 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
   });
   handleMain('jh:cancel-task', (_, projectId, sessionId, turnId) =>
     call('cancelTask', { ...context(projectId, sessionId), turnId }));
+  handleMain('jh:subagents', (_, projectId, sessionId) => call('subagents', context(projectId, sessionId)));
   handleMain('jh:stop-subagent', (_, projectId, sessionId, runId, subagentId) => {
     if (typeof subagentId !== 'string' || !subagentId.trim() || subagentId.length > 400) {
       throw new Error('子代理标识无效。');

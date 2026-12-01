@@ -9,7 +9,7 @@ const readline = require('node:readline');
 const readlinePromises = require('node:readline/promises');
 
 const { readSettings, updateSettings, findProject, legacyProject, addProject,
-  ensureDefaultWorkspace, defaultWorkspaceDirectory } = require('../shared/settings-store.cjs');
+  ensureDefaultWorkspace, defaultWorkspaceDirectory, subagentLimit } = require('../shared/settings-store.cjs');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const VERSION = '0.1.0';
@@ -189,7 +189,8 @@ class Backend {
     this.child.stderr.on('data', chunk => {
       this.stderr = (this.stderr + chunk.toString('utf8')).slice(-16000);
     });
-    readline.createInterface({ input: this.child.stdout }).on('line', line => {
+    this.reader = readline.createInterface({ input: this.child.stdout });
+    this.reader.on('line', line => {
       let message;
       try { message = JSON.parse(line); } catch { return; }
       if (message.event) {
@@ -236,14 +237,32 @@ class Backend {
       request.reject(new Error(message));
     }
     this.pending.clear();
+    this.onFailure?.(new Error(message));
   }
 
   async close() {
     if (this.closed) return;
     this.closed = true;
     this.child.stdin.end();
-    const timer = setTimeout(() => this.child.kill(), 1800);
-    try { await this.stopped; } finally { clearTimeout(timer); }
+    const timer = setTimeout(() => {
+      if (process.platform === 'win32' && this.child.pid) {
+        const killer = spawn('taskkill', ['/pid', String(this.child.pid), '/T', '/F'],
+          { windowsHide: true, stdio: 'ignore' });
+        killer.on('error', () => this.child.kill());
+        killer.unref();
+      } else {
+        this.child.kill();
+      }
+      this.reader.close();
+      this.child.stdout.destroy();
+      this.child.stderr.destroy();
+    }, 1800);
+    try { await this.stopped; } finally {
+      clearTimeout(timer);
+      this.reader.close();
+      this.fail('后端已关闭。');
+      this.listeners.clear();
+    }
   }
 }
 
@@ -252,6 +271,8 @@ async function run(options, dataDirectory) {
   if (!message) throw new Error('请提供任务内容。');
   const model = modelOptions(options);
   const selected = await identity(options, dataDirectory);
+  const settings = readSettings(dataDirectory);
+  const projectSettings = settings.projects.find(item => item.id === selected.projectId);
   const backend = new Backend(runtime(options, dataDirectory));
   const runId = randomUUID();
   let text = '';
@@ -262,6 +283,8 @@ async function run(options, dataDirectory) {
     finished = resolve;
     finishError = reject;
   });
+  completed.catch(() => {});
+  backend.onFailure = finishError;
   const prompts = options.json ? null : readlinePromises.createInterface({
     input: process.stdin,
     output: process.stderr
@@ -319,7 +342,8 @@ async function run(options, dataDirectory) {
       runId,
       permission: options.permission,
       message,
-      autoMemory
+      autoMemory,
+      subagentLimit: subagentLimit(settings, projectSettings)
     });
     const outcome = await completed;
     if (!options.json && !text && resultText) process.stdout.write(resultText);

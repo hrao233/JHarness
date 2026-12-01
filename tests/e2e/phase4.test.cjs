@@ -76,10 +76,15 @@ function launch(dataDirectory) {
   state.closeGracefully = async (timeoutMs = 20000) => {
     const exited = once(child, 'exit');
     child.stdin.end();
-    const timer = new Promise(resolve => setTimeout(() => resolve('timeout'), timeoutMs));
-    const result = await Promise.race([exited.then(() => 'exited'), timer]);
-    if (result === 'timeout') child.kill();
-    return result;
+    let timer;
+    const timeout = new Promise(resolve => { timer = setTimeout(() => resolve('timeout'), timeoutMs); });
+    try {
+      const result = await Promise.race([exited.then(() => 'exited'), timeout]);
+      if (result === 'timeout') child.kill();
+      return result;
+    } finally {
+      clearTimeout(timer);
+    }
   };
   return state;
 }
@@ -285,7 +290,7 @@ test('explore, verifier and worker subagents delegate inside the parent boundary
     try {
       const runId = randomUUID();
       await backend.call('chat', {
-        ...context, ...model, runId, permission: 'assist',
+        ...context, ...model, runId, permission: 'assist', subagentLimit: 8,
         message: 'delegate the investigation, verification and implementation'
       });
       // The verifier's command must arrive at the parent approval gate.
@@ -293,6 +298,11 @@ test('explore, verifier and worker subagents delegate inside the parent boundary
       assert.equal(approval.data.operation, 'run_command');
       assert.match(approval.data.after, /VERIFIER-OK/);
       approvals.push(approval.data);
+      const runningAgents = await backend.call('subagents', context);
+      const verifier = runningAgents.find(agent => agent.role === 'verifier' && agent.status === 'RUNNING');
+      assert.ok(verifier, JSON.stringify(runningAgents));
+      assert.equal(await backend.call('stopSubagent', { ...context, sessionId: randomUUID(), runId,
+        subagentId: verifier.id }), false);
       assert.equal(await backend.call('approve', {
         runId, approvalId: approval.data.id, allow: true
       }), true);
@@ -325,8 +335,12 @@ test('explore, verifier and worker subagents delegate inside the parent boundary
       const checkpoints = await backend.call('checkpoints', context);
       assert.ok(checkpoints.some(item => item.path === 'Worker.txt'), JSON.stringify(checkpoints));
 
-      // Nothing is left running once the parent turn is finished.
-      assert.deepEqual(await backend.call('subagents', context), []);
+      // The task center can inspect recent results after the parent turn finishes.
+      const agents = await backend.call('subagents', context);
+      assert.ok(['explore', 'verifier', 'worker'].every(role => agents.some(agent => agent.role === role)));
+      assert.ok(agents.every(agent => agent.status !== 'RUNNING' && agent.runId === runId));
+      assert.ok(agents.some(agent => agent.role === 'worker' && agent.result.includes('WORKER')));
+      assert.deepEqual(await backend.call('subagents', { ...context, sessionId: randomUUID() }), []);
       const history = await backend.call('history', context);
       assert.equal(history.at(-1).text, 'DELEGATION-COMPLETE');
     } finally {

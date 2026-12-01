@@ -43,6 +43,14 @@ class ProjectSubagentsTest {
     @TempDir Path tempDir;
 
     @Test
+    void clampsConfiguredSubagentLimit() {
+        assertEquals(4, ProjectSubagents.concurrentLimit(RuntimeContext.builder().build()));
+        assertEquals(1, ProjectSubagents.concurrentLimit(RuntimeContext.builder().put("jharness.subagentLimit", -5).build()));
+        assertEquals(8, ProjectSubagents.concurrentLimit(RuntimeContext.builder().put("jharness.subagentLimit", 99).build()));
+        assertEquals(6, ProjectSubagents.concurrentLimit(RuntimeContext.builder().put("jharness.subagentLimit", 6).build()));
+    }
+
+    @Test
     void verifierAndWorkerReuseTheParentApprovalCheckpointAndReportBoundary() throws Exception {
         Path project = Files.createDirectories(tempDir.resolve("project")).toRealPath();
         Path workspace = Files.createDirectories(tempDir.resolve("workspace")).toRealPath();
@@ -513,6 +521,8 @@ class ProjectSubagentsTest {
             assertTrue(awaitTrue(() -> !conversations.liveSubagents().isEmpty(), 10_000L),
                     "the running subagent must be listed before the stop");
 
+            assertFalse(conversations.stopSubagent("other-run", source),
+                    "a child cannot be stopped through another run");
             assertTrue(conversations.stopSubagent(runId, source),
                     "stopping the listed subagent must succeed");
             long childPid = pid;

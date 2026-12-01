@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('jharness', {
   browserControl: (project, action, url = '') => ipcRenderer.invoke('jh:browser-control', project, action, url),
   openBrowser: (project, url) => ipcRenderer.invoke('jh:browser-open', project, url),
   state: () => ipcRenderer.invoke('jh:state'),
+  setSubagentLimit: value => ipcRenderer.invoke('jh:set-subagent-limit', value),
   openProject: () => ipcRenderer.invoke('jh:project'),
   openProjectDirectory: project => ipcRenderer.invoke('jh:project-open-directory', project),
   newSession: (project, preferredId) => ipcRenderer.invoke('jh:session', project, preferredId),
@@ -89,6 +90,7 @@ contextBridge.exposeInMainWorld('jharness', {
   reconcileTask: (project, session, turnId, run, answers, outcomes, options) =>
     ipcRenderer.invoke('jh:reconcile-task', project, session, turnId, run, answers, outcomes, options),
   cancelTask: (project, session, turnId) => ipcRenderer.invoke('jh:cancel-task', project, session, turnId),
+  subagents: (project, session) => ipcRenderer.invoke('jh:subagents', project, session),
   stopSubagent: (project, session, run, subagentId) =>
     ipcRenderer.invoke('jh:stop-subagent', project, session, run, subagentId),
   approve: (run, id, allow) => ipcRenderer.invoke('jh:approve', run, id, allow),

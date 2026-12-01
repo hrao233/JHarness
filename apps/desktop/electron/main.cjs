@@ -11,7 +11,7 @@ const { createManager } = require('./worktree-manager.cjs');
 const maintenance = require('./data-maintenance.cjs');
 const { createStore: createAutomationStore } = require('./automation-store.cjs');
 const { readSettings, updateSettings, findProject, legacyProject, addProject,
-  ensureDefaultWorkspace, insertProject } = require(
+  ensureDefaultWorkspace, insertProject, subagentLimit } = require(
   app.isPackaged ? '../shared/settings-store.cjs' : '../../shared/settings-store.cjs');
 const git = promisify(execFile);
 
@@ -31,7 +31,7 @@ const attachments = new Map();
 const effortValues = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const deepseekEfforts = ['none', 'low', 'high', 'max'];
 const automationScheduler = require('./automation-scheduler.cjs').createAutomationScheduler({
-  app, path, createAutomationStore, settings, changeSettings, changeSession, conversationModel, call, activeRuns,
+  app, path, createAutomationStore, settings, changeSettings, changeSession, conversationModel, call, activeRuns, subagentLimit,
   backendReady: () => !!backendClient.backend?.stdin.writable
 });
 const { initializeAutomations, observeAutomationEvent, syncAutomationSessions, launchAutomationRun, tickAutomations } = automationScheduler;
@@ -100,7 +100,7 @@ function publicSettings() {
     ...model, fastTier: fastTier(model), effortLevels: effortLevels(model), initialEffort: resolveEffort(model),
     hasKey: Boolean(encryptedKey)
   }));
-  return { projects: state.projects, models, defaultModelId: state.defaultModelId, auxModelId: state.auxModelId || '' };
+  return { projects: state.projects, models, defaultModelId: state.defaultModelId, auxModelId: state.auxModelId || '', subagentLimit: subagentLimit(state) };
 }
 
 function migrateBookmarks() {
@@ -203,7 +203,7 @@ function register() {
   const ipcContext = { handleMain, ipcMain, getWin: () => win, browserPanes, settings, call,
     publicSettings, activeRuns, changeProject, clipboard, migrateBookmarks, context, git, managedWorktrees, conversationModel,
     path, changeSettings, randomUUID, insertProject, app, maintenance, dialog, shell, automationScheduler,
-    syncAutomationSessions, launchAutomationRun, findProject, addProject, legacyProject,
+    syncAutomationSessions, launchAutomationRun, findProject, addProject, legacyProject, subagentLimit,
     getDataDirectory: () => dataDirectory, openBlankSession, existsSync, writeFileSync, importAttachment,
     projectParts, label, attachments, createMcpActions, modelInput, resolveEffort, safeStorage };
   require('./ipc-browser.cjs').registerIpcBrowser(ipcContext);
@@ -211,7 +211,7 @@ function register() {
   require('./ipc-project.cjs').registerIpcProject(ipcContext);
   require('./ipc-settings.cjs').registerIpcSettings(ipcContext);
   require('./ipc-conversation.cjs').registerConversationIpc({ handleMain, call, context, settings,
-    conversationModel, activeRuns, changeSession, taskSessions, attachments, projectParts, label });
+    conversationModel, activeRuns, changeSession, taskSessions, attachments, projectParts, label, subagentLimit });
 }
 
 app.setName('JHarness');

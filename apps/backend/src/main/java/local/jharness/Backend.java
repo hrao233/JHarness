@@ -77,6 +77,8 @@ public final class Backend {
     static final Duration SHUTDOWN_WINDOW = Duration.ofMillis(1500);
     private final java.util.Set<String> durableRuns = new java.util.HashSet<>();
     private final Map<String, String> executingSessions = new java.util.HashMap<>();
+    private final Map<String, java.util.LinkedHashMap<String, Map<String, Object>>> recentSubagents =
+            new java.util.LinkedHashMap<>();
     private final Map<String, String> rerunningSessions = new java.util.HashMap<>();
     private final Object bookmarkLock = new Object();
     private final Path dataDirectory;
@@ -294,13 +296,7 @@ public final class Backend {
                     yield conversations.steer(run, message) || durableConversations.steer(run, message);
                 }
                 case "stopSubagent" -> stopSubagent(params);
-                case "subagents" -> {
-                    var workspace = workspace(params);
-                    var sessionId = identifier(params, "sessionId");
-                    var active = new ArrayList<>(durableConversations.liveSubagents(workspace, sessionId));
-                    active.addAll(conversations.liveSubagents());
-                    yield List.copyOf(active);
-                }
+                case "subagents" -> subagents(params);
                 case "approvals" -> listApprovals(params);
                 case "dismissApproval" -> dismissApproval(params);
                 case "approve" -> conversations.approve(identifier(params, "runId"),
@@ -666,12 +662,23 @@ public final class Backend {
             String toolCallId = entry.getKey();
             if (toolCallId.isBlank() || toolCallId.length() > 200)
                 throw new IllegalArgumentException("工具核对标识无效。");
-            String state = entry.getValue().asText();
+            var value = entry.getValue();
+            if (!value.isTextual() && !value.isObject())
+                throw new IllegalArgumentException("请选择每项工具操作的核对结果。");
+            String state = value.isTextual() ? value.asText() : value.path("status").asText();
+            String note = "";
+            if (value.isObject()) {
+                if (!value.path("note").isTextual() || value.path("note").asText().length() > 1000
+                        || value.size() != 2)
+                    throw new IllegalArgumentException("工具核对说明无效。");
+                note = value.path("note").asText().strip();
+            }
             boolean success;
             if (state.equals("success")) success = true;
             else if (state.equals("error")) success = false;
             else throw new IllegalArgumentException("请选择每项工具操作的核对结果。");
             String name = DurableConversation.toolCallName(log, toolCallId);
+            String detail = note.isEmpty() ? "" : "\n用户说明：" + note;
             outcomes.put(
                     toolCallId,
                     ToolResultBlock.of(
@@ -679,8 +686,8 @@ public final class Backend {
                                     name,
                                     TextBlock.builder()
                                             .text(success
-                                                    ? "用户核对：该工具操作已在重启前完成。"
-                                                    : "用户核对：该工具操作未完成。")
+                                                    ? "用户核对：该工具操作已在重启前完成。" + detail
+                                                    : "用户核对：该工具操作未执行。" + detail)
                                             .build())
                             .withState(success ? ToolResultState.SUCCESS : ToolResultState.ERROR));
         }
@@ -784,7 +791,9 @@ public final class Backend {
         if (!List.of("ask", "assist", "plan", "full", "durable", "create").contains(permission))
             throw new IllegalArgumentException("无效的审批模式。");
         String runId = identifier(params, "runId");
-        var runtimeContext = RuntimeContext.builder(context(params)).runId(runId).build();
+        int subagentLimit = Math.max(1, Math.min(8, params.path("subagentLimit").asInt(4)));
+        var runtimeContext = RuntimeContext.builder(context(params)).runId(runId)
+                .put("jharness.subagentLimit", subagentLimit).build();
         var project = Path.of(required(params, "projectPath")).toRealPath();
         String task = requireInput ? required(params, "message") : "";
         var message = requireInput
@@ -816,6 +825,7 @@ public final class Backend {
         var config = new ArrayList<String>();
         config.add(project.toString());
         config.add(permission);
+        config.add(Integer.toString(subagentLimit));
         for (String field : List.of("provider", "baseUrl", "model", "key", "effort", "serviceTier",
                 "auxProvider", "auxBaseUrl", "auxModel", "auxKey"))
             config.add(params.path(field).asText(""));
@@ -851,11 +861,26 @@ public final class Backend {
      * path the desktop already received, so the UI never has to guess internal handles.
      */
     private boolean stopSubagent(JsonNode params) throws Exception {
-        String subagentId = identifier(params, "subagentId");
+        String subagentId = required(params, "subagentId");
+        if (subagentId.length() > 400 || !subagentId.matches("[A-Za-z0-9_/-]+"))
+            throw new IllegalArgumentException("子代理标识无效。");
         String runId = params.path("runId").asText("");
+        if (!runId.isBlank()) requireIdentifier(runId);
         String sessionId = params.path("sessionId").asText("");
-        if (!sessionId.isBlank()) {
-            if (durableConversations.stopSubagent(workspace(params), sessionId, subagentId)) return true;
+        if (sessionId.isBlank())
+            return !runId.isBlank() && conversations.stopSubagent(runId, subagentId);
+        requireIdentifier(sessionId);
+        if (durableConversations.stopSubagent(workspace(params), sessionId, subagentId)) return true;
+        String key = sessionKey(params);
+        synchronized (executionLock) {
+            if (!runId.isBlank() && !key.equals(executingSessions.get(runId))) return false;
+            if (runId.isBlank()) {
+                var records = recentSubagents.get(key);
+                var record = records == null ? null : records.get(subagentId);
+                if (record == null || !(record.get("runId") instanceof String owner)
+                        || !key.equals(executingSessions.get(owner))) return false;
+                runId = owner;
+            }
         }
         return conversations.stopSubagent(runId, subagentId);
     }
@@ -1103,7 +1128,42 @@ public final class Backend {
                 : "请求失败，请检查模型设置和项目是否可访问。";
     }
 
+    private List<Map<String, Object>> subagents(JsonNode params) {
+        String key = sessionKey(params);
+        synchronized (executionLock) {
+            var records = recentSubagents.get(key);
+            if (records == null) return List.of();
+            return records.values().stream().map(record -> {
+                var view = new java.util.LinkedHashMap<>(record);
+                if ("RUNNING".equals(view.get("status")) && view.get("startedAt") instanceof Number start)
+                    view.put("durationMs", Math.max(0, System.currentTimeMillis() - start.longValue()));
+                return Map.<String, Object>copyOf(view);
+            }).toList();
+        }
+    }
+
+    private void recordSubagent(String runId, String type, Object data) {
+        if (!type.startsWith("subagent-") || !(data instanceof Map<?, ?> payload)) return;
+        Object id = payload.get("id");
+        if (!(id instanceof String source) || source.isBlank()) return;
+        synchronized (executionLock) {
+            String key = executingSessions.get(runId);
+            if (key == null) return;
+            var records = recentSubagents.computeIfAbsent(key, ignored -> new java.util.LinkedHashMap<>());
+            var record = new java.util.LinkedHashMap<String, Object>();
+            if (records.containsKey(source)) record.putAll(records.get(source));
+            payload.forEach((name, value) -> { if (name instanceof String field && value != null) record.put(field, value); });
+            record.put("runId", runId);
+            if (type.equals("subagent-start")) record.put("status", "RUNNING");
+            if (!record.containsKey("status")) record.put("status", "RUNNING");
+            records.put(source, Map.copyOf(record));
+            while (records.size() > 100) records.remove(records.keySet().iterator().next());
+            while (recentSubagents.size() > 200) recentSubagents.remove(recentSubagents.keySet().iterator().next());
+        }
+    }
+
     private void event(String runId, String type, Object data) {
+        recordSubagent(runId, type, data);
         if ("done".equals(type)) browsers.finished(runId);
         if ("done".equals(type)) synchronized (executionLock) { executingSessions.remove(runId); durableRuns.remove(runId); }
         send(Map.of("event", type, "runId", runId, "data", data));

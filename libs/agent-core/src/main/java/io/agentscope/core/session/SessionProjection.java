@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.session;
 
+import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.state.AgentState;
@@ -70,6 +71,17 @@ public record SessionProjection(
                                 id,
                                 JsonUtils.getJsonCodec()
                                         .convertValue(result, ToolResultBlock.class));
+                    }
+                }
+                case "tool/result" -> {
+                    if (data.get("message") != null) {
+                        var message = JsonUtils.getJsonCodec().convertValue(data.get("message"), Msg.class);
+                        for (var result : message.getContentBlocks(ToolResultBlock.class)) {
+                            if (result.getId() != null) {
+                                uncertain.remove(result.getId());
+                                results.put(result.getId(), result);
+                            }
+                        }
                     }
                 }
                 case "recovery/applied" -> {

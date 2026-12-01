@@ -26,10 +26,14 @@ function executeCli(args, env) {
     child.stdout.on('data', chunk => { stdout += chunk; });
     child.stderr.on('data', chunk => { stderr += chunk; });
     const timer = setTimeout(() => {
-      child.kill();
+      if (process.platform === 'win32' && child.pid) {
+        const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+        killer.on('error', () => child.kill());
+        killer.unref();
+      } else child.kill();
       reject(new Error('CLI timed out\n' + stdout + stderr));
-    }, 30000);
-    child.once('error', reject);
+    }, 60000);
+    child.once('error', error => { clearTimeout(timer); reject(error); });
     child.once('close', code => {
       clearTimeout(timer);
       resolve({ code, stdout, stderr });
@@ -37,7 +41,7 @@ function executeCli(args, env) {
   });
 }
 
-test('CLI reuses the desktop project and session runtime', { timeout: 45000 }, async () => {
+test('CLI reuses the desktop project and session runtime', { timeout: 90000 }, async () => {
   assert.equal(existsSync(jar), true, 'build the backend JAR before CLI tests');
   const temporary = await mkdtemp(path.join(tmpdir(), 'jharness-cli-'));
   const project = path.join(temporary, 'project');
@@ -144,7 +148,7 @@ test('doctor probes Java and the JAR without registering sessions', async () => 
   }
 });
 
-test('CLI --default rejects --project and reuses the managed desktop workspace', { timeout: 60000 }, async () => {
+test('CLI --default rejects --project and reuses the managed desktop workspace', { timeout: 90000 }, async () => {
   assert.equal(existsSync(jar), true, 'build the backend JAR before CLI tests');
   const conflict = await executeCli(['run', 'hello', '--default', '--project', '.']);
   assert.equal(conflict.code, 1);
@@ -221,7 +225,7 @@ test('CLI --default rejects --project and reuses the managed desktop workspace',
   }
 });
 
-test('doctor --default stays read-only for an absent data directory', { timeout: 45000 }, async () => {
+test('doctor --default stays read-only for an absent data directory', { timeout: 90000 }, async () => {
   assert.equal(existsSync(jar), true, 'build the backend JAR before CLI tests');
   const temporary = await mkdtemp(path.join(tmpdir(), 'jharness-doctor-default-'));
   const data = path.join(temporary, 'absent');

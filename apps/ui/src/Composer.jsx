@@ -416,6 +416,7 @@ export function InterruptedApprovals({ projectId, api, errorText }) {
 export function TaskRecovery({ task, blocked, canceling, resume, cancel, refresh }) {
   const [answers, setAnswers] = useState({});
   const [outcomes, setOutcomes] = useState({});
+  const [notes, setNotes] = useState({});
   const { approvals = [], uncertain } = task;
   const uncertainCalls = task.uncertainCalls || [];
   const needsApproval = approvals.length > 0;
@@ -464,6 +465,10 @@ export function TaskRecovery({ task, blocked, canceling, resume, cancel, refresh
           <button type="button" className="secondary" disabled={blocked} aria-pressed={outcomes[item.id] === 'success'}
             onClick={() => setOutcomes(previous => ({ ...previous, [item.id]: 'success' }))}>已完成</button>
         </div>
+        <label>核对说明（可选）
+          <input aria-label={'核对说明 ' + item.name} maxLength={1000} value={notes[item.id] || ''}
+            disabled={blocked} onChange={event => setNotes(previous => ({ ...previous, [item.id]: event.target.value }))}/>
+        </label>
       </div>)}
     </div>}
     {needsApproval && <div className="recoverable-task-approvals">
@@ -483,7 +488,8 @@ export function TaskRecovery({ task, blocked, canceling, resume, cancel, refresh
       <button type="button" className="primary" disabled={blocked || !canResume}
         onClick={() => resume(
           Object.fromEntries(approvals.map(item => [item.id, answers[item.id]])),
-          outcomes)}>
+          Object.fromEntries(uncertainCalls.map(item => [item.id, notes[item.id]?.trim()
+            ? { status: outcomes[item.id], note: notes[item.id].trim() } : outcomes[item.id]])))}>
         {uncertain ? '提交核对并继续' : needsApproval ? '提交决定并继续' : '继续任务'}
       </button>
     </div>

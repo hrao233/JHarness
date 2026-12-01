@@ -14,6 +14,11 @@ function readJson(file, fallback) {
   }
 }
 
+function subagentLimit(settings, project) {
+  const configured = project?.subagentLimit ?? settings.subagentLimit;
+  return Number.isFinite(configured) ? Math.max(1, Math.min(8, Math.trunc(configured))) : 4;
+}
+
 function readSettings(directory) {
   return readJson(path.join(directory, 'settings.json'), { projects: [] });
 }
@@ -34,7 +39,15 @@ function updateSettings(directory, change) {
       const temporary = file + '.' + randomUUID() + '.tmp';
       try {
         fs.writeFileSync(temporary, JSON.stringify(settings, null, 2) + '\n', 'utf8');
-        fs.renameSync(temporary, file);
+        for (let attempt = 0; ; attempt++) {
+          try {
+            fs.renameSync(temporary, file);
+            break;
+          } catch (error) {
+            if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || attempt >= 5) throw error;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (attempt + 1));
+          }
+        }
       } finally {
         fs.rmSync(temporary, { force: true });
       }
@@ -115,5 +128,5 @@ function addProject(settings, directory, legacy) {
   return insertProject(settings, project);
 }
 
-module.exports = { DEFAULT_WORKSPACE_DIRECTORY, DEFAULT_WORKSPACE_NAME, readSettings, updateSettings,
+module.exports = { subagentLimit, DEFAULT_WORKSPACE_DIRECTORY, DEFAULT_WORKSPACE_NAME, readSettings, updateSettings,
   findProject, legacyProject, defaultWorkspaceDirectory, ensureDefaultWorkspace, insertProject, addProject };

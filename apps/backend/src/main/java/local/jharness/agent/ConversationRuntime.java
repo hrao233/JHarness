@@ -415,6 +415,7 @@ public final class ConversationRuntime implements AutoCloseable {
                 running.events.cancelSubagent(runId, stopped.sourcePath());
                 return true;
             }
+            return false;
         }
         for (var running : runs.values()) {
             var stopped = running.spawn == null ? null : running.spawn.cancelSubagent(subagentId);

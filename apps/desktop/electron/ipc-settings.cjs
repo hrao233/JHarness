@@ -1,4 +1,4 @@
-function registerIpcSettings({ handleMain, getWin, call, publicSettings, changeSettings, randomUUID, dialog, createMcpActions, modelInput, resolveEffort, safeStorage }) {
+function registerIpcSettings({ handleMain, getWin, call, publicSettings, changeSettings, randomUUID, dialog, createMcpActions, modelInput, resolveEffort, safeStorage, subagentLimit }) {
   handleMain('jh:external-plugins', (_, projectId) => call('listExternalPlugins', { projectId }));
   handleMain('jh:install-external-plugin', async (_, projectId) => {
     const result = await dialog.showOpenDialog(getWin(), {
@@ -39,6 +39,11 @@ function registerIpcSettings({ handleMain, getWin, call, publicSettings, changeS
     call('testMcpServer', projectId ? { serverId, projectId } : { serverId }));
   handleMain('jh:remove-mcp-server', (_, serverId, projectId) =>
     call('removeMcpServer', projectId ? { serverId, projectId } : { serverId }));
+  handleMain('jh:set-subagent-limit', (_, value) => {
+    if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('并发上限无效。');
+    changeSettings(state => { state.subagentLimit = subagentLimit({ subagentLimit: value }); });
+    return publicSettings();
+  });
   handleMain('jh:test-model', (_, input) => {
     const model = modelInput(input);
     const effort = resolveEffort(model, input.testEffort);

@@ -309,7 +309,7 @@ The backend package command with `-Dtest=local.jharness.**` passed all 84 JHarne
 
 Verification for this phase: `mvn -pl apps/backend -am package -Dtest=local.jharness.**` ran 89 JHarness tests with zero failures (including the new `AssistModeRecoveryTest` and `ProjectSubagentsTest`); `mvn -pl libs/agent-core test -Dtest=*Session*` ran 69 tests including the new `SessionViewsInterruptedDraftTest`; `mvn -pl libs/agent-harness -am test -Dtest=*Subagent*,*AgentSpawnTool*,*AgentSession*` ran 174 tests with zero failures; `npm test` covers the new `phase4-ui` unit test and the new `tests/e2e/phase4.test.cjs` cross-process restart and subagent delegation scenarios.
 
-Remaining gaps: per-task desktop reconciliation UI for uncertain tool results, an explicit per-subagent output view in the task center, and configurable per-project subagent ceilings shared with the settings store.
+The subsequent direction 3 work adds per-call desktop reconciliation, a task-center subagent view and a configurable global ceiling. Recent subagent records are retained in the current backend process and are cleared on restart.
 
 ### Phase 4 review fixes (2026-11-29)
 
@@ -336,7 +336,7 @@ Verification on Windows with `ELECTRON_RUN_AS_NODE` cleared before each command:
   a pending approval task. An opt-in packaged-backend test kills an approved
   command after an observable effect, waits for the real lease, reconciles the
   original tool call, and proves there is no duplicate effect after another restart.
-  Direct desktop reconciliation and the recorded-result crash case remain.
+  The desktop now provides per-call choices and optional notes; the recovery projection also handles an already persisted tool result.
 - M3 now exposes recent model context, message-level session branching, source
   navigation, Markdown/JSON export, a v1 migration sample and a rebuildable
   SQLite FTS5 recall index with CJK bigram tokens. A branch records its source
@@ -375,3 +375,9 @@ Verification on Windows with `ELECTRON_RUN_AS_NODE` cleared before each command:
 
 The [maturity roadmap](../roadmap/jharness.md) defines the product acceptance
 scenarios and the next delivery increments.
+
+### Direction 3 reliability work
+
+- The desktop recovery card requires a decision for every uncertain tool call and accepts an optional note. The backend accepts both legacy string outcomes and the new status-and-note object. Persisted tool-result events clear uncertainty and restore the result into model context.
+- The task center can select a session, inspect its running and recent subagents and stop a running child. Recent records are bounded and retained for the lifetime of the backend process. The global concurrency setting defaults to four, clamps to one through eight and is passed through desktop, automation and CLI requests.
+- Desktop, CLI and data restore update settings through the SQLite writer lock. Atomic rename retries transient Windows sharing failures. A six-process stress test covers concurrent session and project-setting writes. CLI cleanup closes readline and stdio on forced shutdown and rejects a pending run when the backend exits unexpectedly.

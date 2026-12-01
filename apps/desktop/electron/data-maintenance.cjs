@@ -2,6 +2,9 @@ const { createHash } = require('node:crypto');
 const { createReadStream } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { existsSync, writeFileSync } = require('node:fs');
+const sharedSettings = path.join(__dirname, '../shared/settings-store.cjs');
+const { readSettings, updateSettings } = require(existsSync(sharedSettings) ? sharedSettings : '../../shared/settings-store.cjs');
 
 const FORMAT = 'jharness-backup-v1';
 const MAX_FILES = 50_000;
@@ -78,6 +81,12 @@ async function createBackup(dataDirectory, destinationRoot) {
     }
     entries.sort();
     for (const entry of entries) {
+      if (entry === 'settings.json') {
+        updateSettings(source, state => {
+          writeFileSync(path.join(output, entry), JSON.stringify(state, null, 2) + '\n', 'utf8');
+        });
+        continue;
+      }
       await fs.cp(path.join(source, entry), path.join(output, entry), {
         recursive: true,
         filter: file => !excluded(path.basename(file)),
@@ -181,6 +190,14 @@ async function restoreBackup(dataDirectory, backupDirectory) {
     const destination = path.join(target, entry);
     if (!within(target, destination)) throw new Error('恢复条目越界。');
     if (excluded(entry)) continue;
+    if (entry === 'settings.json') {
+      const restored = JSON.parse(await fs.readFile(path.join(source.path, entry), 'utf8'));
+      updateSettings(target, current => {
+        for (const key of Object.keys(current)) delete current[key];
+        Object.assign(current, restored);
+      });
+      continue;
+    }
     await clearRestorable(destination);
     await fs.cp(path.join(source.path, entry), destination, {
       recursive: true,
@@ -206,7 +223,7 @@ async function restoreBackup(dataDirectory, backupDirectory) {
 async function status(dataDirectory) {
   const root = await fs.realpath(dataDirectory);
   const collected = await collect(root);
-  const settings = JSON.parse(await fs.readFile(path.join(root, 'settings.json'), 'utf8'));
+  const settings = readSettings(root);
   return {
     path: root,
     projects: Array.isArray(settings.projects) ? settings.projects.length : 0,

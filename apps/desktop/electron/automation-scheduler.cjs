@@ -1,5 +1,5 @@
 function createAutomationScheduler({ app, path, createAutomationStore, settings, changeSettings, changeSession,
-  conversationModel, call, activeRuns, backendReady }) {
+  conversationModel, call, activeRuns, subagentLimit, backendReady }) {
   let automationStore;
   let automationTimer;
   let automationTicking = false;
@@ -68,6 +68,7 @@ async function launchAutomationRun(run) {
       permission: 'durable',
       effort,
       autoMemory: project.autoMemory === true,
+      subagentLimit: subagentLimit(settings(), project),
       serviceTier: fast ? model.fastTier : ''
     });
     changeSession(project.id, session.id, current => { current.updatedAt = Date.now(); });

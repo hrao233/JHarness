@@ -22,8 +22,14 @@ async function main() {
   const data = await mkdtemp(path.join(tmpdir(), 'jharness-gui-smoke-'));
   try {
     if (process.argv.includes('--recovery')) {
-      await verifyUncertainCommand(data);
+      const uncertainData = path.join(data, 'uncertain');
+      const persistedData = path.join(data, 'persisted');
+      await mkdir(uncertainData);
+      await mkdir(persistedData);
+      await verifyUncertainCommand(uncertainData);
       console.log('PACKAGED_UNCERTAIN_RECOVERY_OK');
+      await verifyPersistedResult(persistedData);
+      console.log('PACKAGED_PERSISTED_RESULT_RECOVERY_OK');
       return;
     }
     const verified = await verifyManifest(path.join(__dirname, '..', '..', 'release', 'win-unpacked'));
@@ -406,7 +412,7 @@ async function verifyUncertainCommand(data) {
 
     const reconciliationId = randomUUID();
     await backend.call('reconcileTask', {
-      ...resume, runId: reconciliationId, answers: {}, outcomes: { [callId]: 'success' }
+      ...resume, runId: reconciliationId, answers: {}, outcomes: { [callId]: { status: 'success', note: '标记文件已核对' } }
     });
     const done = await backend.waitEvent(reconciliationId, 'done');
     assert.equal(done.data.status, 'completed');
@@ -415,6 +421,7 @@ async function verifyUncertainCommand(data) {
     assert.equal(toolResults.length, 1);
     assert.equal(toolResults[0].tool_call_id, callId);
     assert.match(toolResults[0].content, /用户核对.+重启前完成/);
+    assert.match(toolResults[0].content, /标记文件已核对/);
     assert.deepEqual(await effects(), [marker]);
     await backend.close();
 
@@ -431,6 +438,72 @@ async function verifyUncertainCommand(data) {
       server.closeAllConnections();
       server.close();
     }
+  }
+}
+
+async function verifyPersistedResult(data) {
+  const projectPath = path.join(data, 'project');
+  const workspace = path.join(data, 'workspaces');
+  await mkdir(projectPath);
+  await mkdir(workspace);
+  const context = { projectId: randomUUID(), sessionId: randomUUID(), projectPath };
+  const callId = 'persisted-result-command';
+  const marker = randomUUID();
+  const markerFile = path.join(projectPath, 'effect.txt');
+  const command = "Add-Content -LiteralPath 'effect.txt' -Value '" + marker + "'";
+  const requests = [];
+  let crashed = false;
+  let pendingResponse;
+  const server = createServer(async (request, response) => {
+    let raw = '';
+    for await (const chunk of request) raw += chunk;
+    const body = JSON.parse(raw);
+    requests.push(body.messages);
+    const hasResult = body.messages.some(message => message.role === 'tool');
+    if (hasResult && !crashed) { pendingResponse = response; return; }
+    const delta = hasResult
+      ? { role: 'assistant', content: '已复用保存的工具结果' }
+      : { role: 'assistant', tool_calls: [{ index: 0, id: callId, type: 'function',
+        function: { name: 'run_command', arguments: JSON.stringify({ command }) } }] };
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.end('data: ' + JSON.stringify({ id: 'chatcmpl-' + randomUUID(), object: 'chat.completion.chunk',
+      created: 1, model: 'fixture', choices: [{ index: 0, delta,
+        finish_reason: delta.tool_calls ? 'tool_calls' : 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const model = { provider: 'compatible', model: 'fixture', key: 'fixture-key',
+    baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1' };
+  let backend;
+  try {
+    backend = await launchPackagedBackend(workspace);
+    const firstRun = randomUUID();
+    await backend.call('chat', { ...context, ...model, runId: firstRun, permission: 'durable', message: '执行一次命令' });
+    await backend.waitEvent(firstRun, 'done', event => event.data.status === 'suspended');
+    const pending = await backend.call('task', context);
+    await backend.call('resumeTask', { ...context, ...model, turnId: pending.turnId,
+      runId: randomUUID(), answers: { [callId]: true } });
+    await poll(() => pendingResponse, 30000, 100, 'The model did not receive the saved result');
+    assert.deepEqual((await readFile(markerFile, 'utf8')).trim().split(/\r?\n/), [marker]);
+    await backend.killTree();
+    crashed = true;
+    pendingResponse.destroy();
+    backend = await launchPackagedBackend(workspace);
+    const interrupted = await poll(async () => {
+      const task = await backend.call('task', context);
+      return task.status === 'interrupted' && task.leaseSeconds === 0 && task;
+    }, 135000, 1000, 'The interrupted task did not become available');
+    assert.equal(interrupted.uncertain, false);
+    assert.deepEqual(interrupted.uncertainCalls, []);
+    const resumed = randomUUID();
+    await backend.call('resumeTask', { ...context, ...model, turnId: pending.turnId, runId: resumed, answers: {} });
+    assert.equal((await backend.waitEvent(resumed, 'done')).data.status, 'completed');
+    assert.ok(requests.at(-1).some(message => message.role === 'tool' && message.tool_call_id === callId));
+    assert.deepEqual((await readFile(markerFile, 'utf8')).trim().split(/\r?\n/), [marker]);
+  } finally {
+    if (backend) await backend.killTree();
+    server.closeAllConnections();
+    server.close();
   }
 }
 

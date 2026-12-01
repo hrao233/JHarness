@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.session.SessionEvent;
 import io.agentscope.core.session.SessionKey;
@@ -69,6 +70,34 @@ class SessionRecoveryIntegrationTest {
                 .toList();
         assertEquals(1, results.size());
         assertEquals(ToolResultState.SUCCESS, results.get(0).getState());
+    }
+
+    @Test
+    void restoresPersistedToolResultWithoutMarkingItUncertain() {
+        String sessionId = UUID.randomUUID().toString();
+        var context = RuntimeContext.builder().userId("local").sessionId(sessionId).build();
+        var store = new WorkspaceSessionLogStore(new LocalFilesystem(temporary));
+        var key = new SessionKey("local", "jharness", sessionId);
+        var log = store.open(key, context);
+        var writer = log.acquire("crashed-writer", Duration.ofMinutes(1));
+        var result = ToolResultBlock.of("call-persisted", "run_command",
+                TextBlock.builder().text("saved command output").build());
+        try {
+            log.commit(writer, "seed", 0, List.of(
+                    event(1, "state/checkpoint", Map.of("stateJson", AgentState.builder().build().toJson(),
+                            "projectorVersion", 1)),
+                    event(2, "tool/dispatch", Map.of("toolCallId", "call-persisted")),
+                    event(3, "tool/result", Map.of("message", ToolResultMessage.builder().result(result).build()))));
+        } finally {
+            log.release(writer);
+        }
+        var restored = SessionProjection.read(store.open(key, context));
+        assertTrue(restored.uncertainToolCalls().isEmpty());
+        var results = restored.restore().getContext().stream()
+                .flatMap(message -> message.getContentBlocks(ToolResultBlock.class).stream()).toList();
+        assertEquals(1, results.size());
+        assertEquals("call-persisted", results.get(0).getId());
+        assertTrue(results.get(0).getOutput().toString().contains("saved command output"));
     }
 
     private static SessionEvent event(long seq, String type, Map<String, Object> data) {

@@ -6,11 +6,14 @@ const DEFAULT_WORKSPACE_DIRECTORY = 'default-workspace';
 const DEFAULT_WORKSPACE_NAME = '默认工作区';
 
 function readJson(file, fallback) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (error) {
-    if (error.code === 'ENOENT') return fallback;
-    throw error;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch (error) {
+      if (error.code === 'ENOENT') return fallback;
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || attempt >= 5) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (attempt + 1));
+    }
   }
 }
 
@@ -37,7 +40,7 @@ function updateSettings(directory, change) {
   fs.mkdirSync(directory, { recursive: true });
   const lock = new DatabaseSync(path.join(directory, 'settings-lock.sqlite'));
   try {
-    lock.exec('PRAGMA busy_timeout=5000');
+    lock.exec('PRAGMA busy_timeout=15000');
     lock.exec('BEGIN IMMEDIATE');
     const settings = readSettings(directory);
     const before = JSON.stringify(settings);

@@ -60,8 +60,10 @@ public final class SessionRecorder {
     private final AtomicBoolean exporting = new AtomicBoolean();
     public static final String TURN_ID_KEY = "agentscope.session.turnId";
     private static final Duration LEASE = Duration.ofMinutes(2);
+    private static final long LEASE_RENEWAL_INTERVAL_NANOS = Duration.ofSeconds(30).toNanos();
     private final SessionLog log;
     private final SessionLog.Writer writer;
+    private long lastLeaseRenewalNanos;
     private final String runId;
     private final boolean resumedTurn;
     private final String turnId;
@@ -102,6 +104,7 @@ public final class SessionRecorder {
         this.log = log;
         this.turnId = turnId == null ? UUID.randomUUID().toString() : turnId;
         this.writer = log.acquire(runId, LEASE);
+        this.lastLeaseRenewalNanos = System.nanoTime();
         try {
             initial = SessionProjection.read(log);
             durableSeq = initial.asOfSeq();
@@ -252,8 +255,18 @@ public final class SessionRecorder {
 
     public synchronized void flushNow() {
         check();
-        log.renew(writer, LEASE);
-        if (pending.isEmpty()) return;
+        long now = System.nanoTime();
+        boolean renewDue = (now - lastLeaseRenewalNanos) >= LEASE_RENEWAL_INTERVAL_NANOS;
+        if (pending.isEmpty()) {
+            if (!renewDue) return;
+            log.renew(writer, LEASE);
+            lastLeaseRenewalNanos = System.nanoTime();
+            return;
+        }
+        if (renewDue) {
+            log.renew(writer, LEASE);
+            lastLeaseRenewalNanos = System.nanoTime();
+        }
         if (batchId == null) batchId = UUID.randomUUID().toString();
         try {
             var head = log.commit(writer, batchId, durableSeq, List.copyOf(pending));

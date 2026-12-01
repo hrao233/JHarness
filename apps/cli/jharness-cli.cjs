@@ -139,7 +139,8 @@ async function identity(options, dataDirectory, readOnly = false) {
       entry.sessions = sessions;
       sessions.unshift({ id: sessionId, title: 'CLI 会话', permission: options.permission, updatedAt: Date.now() });
     }
-    return { project, projectId: entry.id, sessionId, source };
+    return { project, projectId: entry.id, sessionId, source,
+      subagentLimit: subagentLimit(settings, entry) };
   }
   return readOnly ? select(readSettings(dataDirectory)) : updateSettings(dataDirectory, select);
 }
@@ -274,8 +275,6 @@ async function run(options, dataDirectory) {
   if (!message) throw new Error('请提供任务内容。');
   const model = modelOptions(options);
   const selected = await identity(options, dataDirectory);
-  const settings = readSettings(dataDirectory);
-  const projectSettings = settings.projects.find(item => item.id === selected.projectId);
   const backend = new Backend(runtime(options, dataDirectory));
   const runId = randomUUID();
   let text = '';
@@ -288,10 +287,17 @@ async function run(options, dataDirectory) {
   });
   completed.catch(() => {});
   backend.onFailure = finishError;
-  const prompts = options.json ? null : readlinePromises.createInterface({
-    input: process.stdin,
-    output: process.stderr
-  });
+  let prompts = null;
+  function promptInterface() {
+    if (options.json) return null;
+    if (!prompts) {
+      prompts = readlinePromises.createInterface({
+        input: process.stdin,
+        output: process.stderr
+      });
+    }
+    return prompts;
+  }
 
   backend.listen(messageEvent => {
     const { event, data } = messageEvent;
@@ -312,14 +318,15 @@ async function run(options, dataDirectory) {
     if (event === 'error') finishError(new Error(data.message || '任务失败。'));
     if (event === 'done') finished({ status: data.status || 'done', selected, runId });
     if (event === 'approval') {
-      if (prompts) {
+      const prompt = promptInterface();
+      if (prompt) {
         if (data.operation === 'plugin_tool') {
           process.stderr.write('外部插件将以当前用户权限运行。参数 ' + data.after + '\n');
         }
         if (['run_command', 'start_background_command'].includes(data.operation)) {
           process.stderr.write(data.after + '\n');
         }
-        void prompts.question(
+        void prompt.question(
           '批准 ' + data.operation + (data.path ? ' ' + data.path : '') + '？[y/N] ')
           .then(answer => backend.call('approve', {
             runId, approvalId: data.id, allow: /^y(es)?$/i.test(answer.trim())
@@ -347,7 +354,7 @@ async function run(options, dataDirectory) {
       durable: options.durable || options.permission === 'durable',
       message,
       autoMemory,
-      subagentLimit: subagentLimit(settings, projectSettings)
+      subagentLimit: selected.subagentLimit
     });
     const outcome = await completed;
     if (!options.json && !text && resultText) process.stdout.write(resultText);

@@ -359,10 +359,13 @@ public final class ConversationRuntime implements AutoCloseable {
                 running.closeSubagents();
                 running.agent.close();
             } finally {
-                running.memory.close();
-                String terminal = running.turnStatus(status);
-                runs.remove(running.runId, running);
-                listener.event(running.runId, "done", Map.of("status", terminal));
+                try {
+                    running.memory.close();
+                } finally {
+                    String terminal = running.turnStatus(status);
+                    runs.remove(running.runId, running);
+                    listener.event(running.runId, "done", Map.of("status", terminal));
+                }
             }
         }
     }

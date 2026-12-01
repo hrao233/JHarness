@@ -105,8 +105,12 @@ public final class JournalSessionLog implements SessionLog {
     @Override
     public Writer acquire(String owner, Duration lease) {
         SessionHeader desired = SessionHeader.current();
-        storage.compareAndSet(path("session.json"), 0, bytes(desired));
-        var header = parse(storage.read(path("session.json")).bytes(), SessionHeader.class);
+        var existing = storage.read(path("session.json"));
+        if (existing == null) {
+            storage.compareAndSet(path("session.json"), 0, bytes(desired));
+            existing = storage.read(path("session.json"));
+        }
+        var header = parse(existing.bytes(), SessionHeader.class);
         header.validate();
         if (!header.authority().equals(desired.authority()))
             throw new SessionLogException(

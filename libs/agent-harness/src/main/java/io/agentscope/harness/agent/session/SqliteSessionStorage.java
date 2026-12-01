@@ -29,16 +29,21 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import org.sqlite.SQLiteConfig;
+import org.sqlite.SQLiteErrorCode;
 
 /** Windows local journal storage, using atomic SQL writes and synchronous rollback journals. */
 final class SqliteSessionStorage implements AtomicSessionStorage {
     private static final int BUSY_TIMEOUT_MS = 60_000;
+    private static final int READ_ALL_BATCH_SIZE = 500;
+    private static final Set<Path> INITIALIZED_DATABASES = ConcurrentHashMap.newKeySet();
+    private static final ConcurrentHashMap<Path, Object> INIT_LOCKS = new ConcurrentHashMap<>();
     private final Path database;
-    private volatile boolean schemaReady;
 
     SqliteSessionStorage(Path root) {
-        this.database = root.resolve("journal.sqlite3");
+        this.database = root.resolve("journal.sqlite3").toAbsolutePath().normalize();
     }
 
     private Connection connect(boolean write) throws SQLException, IOException {
@@ -51,9 +56,20 @@ final class SqliteSessionStorage implements AtomicSessionStorage {
         if (!write) {
             return DriverManager.getConnection("jdbc:sqlite:" + database, config.toProperties());
         }
-        boolean ensureSchema = !schemaReady || !Files.exists(database);
+        boolean ensureSchema = !INITIALIZED_DATABASES.contains(database) || !Files.exists(database);
         if (ensureSchema) {
-            schemaReady = false;
+            initializeDatabase();
+        }
+        config.setSynchronous(SQLiteConfig.SynchronousMode.FULL);
+        return DriverManager.getConnection("jdbc:sqlite:" + database, config.toProperties());
+    }
+
+    private void initializeDatabase() throws SQLException, IOException {
+        if (INIT_LOCKS.size() > 1024) INIT_LOCKS.clear();
+        Object lock = INIT_LOCKS.computeIfAbsent(database, ignored -> new Object());
+        synchronized (lock) {
+            if (INITIALIZED_DATABASES.contains(database) && Files.exists(database)) return;
+            INITIALIZED_DATABASES.remove(database);
             Files.createDirectories(database.getParent());
             // The JDBC driver probes a missing database with createNewFile/delete. Reserve the
             // empty file atomically first so concurrent initial opens cannot delete another's file.
@@ -62,29 +78,63 @@ final class SqliteSessionStorage implements AtomicSessionStorage {
             } catch (FileAlreadyExistsException alreadyCreated) {
                 // Another writer owns initialization; SQLite serializes its schema transaction.
             }
-            config.setJournalMode(SQLiteConfig.JournalMode.DELETE);
-        }
-        config.setSynchronous(SQLiteConfig.SynchronousMode.FULL);
-        Connection connection =
-                DriverManager.getConnection("jdbc:sqlite:" + database, config.toProperties());
-        if (!ensureSchema) return connection;
-        try {
-            try (var statement = connection.createStatement()) {
-                statement.execute("PRAGMA synchronous=EXTRA");
-                statement.executeUpdate(
-                        "CREATE TABLE IF NOT EXISTS session_objects (path TEXT PRIMARY KEY, version"
-                                + " INTEGER NOT NULL CHECK(version > 0), payload BLOB NOT NULL)");
+            var config = new SQLiteConfig();
+            config.setBusyTimeout(BUSY_TIMEOUT_MS);
+            config.setSynchronous(SQLiteConfig.SynchronousMode.FULL);
+            long deadline = System.nanoTime() + BUSY_TIMEOUT_MS * 1_000_000L;
+            for (int attempt = 0; ; attempt++) {
+                try (var connection =
+                                DriverManager.getConnection(
+                                        "jdbc:sqlite:" + database, config.toProperties());
+                        var statement = connection.createStatement()) {
+                    // Only switch journal_mode or run DDL when needed so concurrent JVMs opening an
+                    // already-initialized database do not take exclusive pragma/DDL locks.
+                    String mode = "";
+                    try (var result = statement.executeQuery("PRAGMA journal_mode")) {
+                        if (result.next() && result.getString(1) != null)
+                            mode = result.getString(1);
+                    }
+                    if (!"delete".equalsIgnoreCase(mode)) {
+                        statement.execute("PRAGMA journal_mode=DELETE");
+                    }
+                    boolean tableExists;
+                    try (var result =
+                            statement.executeQuery(
+                                    "SELECT 1 FROM sqlite_master WHERE type='table' AND"
+                                            + " name='session_objects'")) {
+                        tableExists = result.next();
+                    }
+                    if (!tableExists) {
+                        statement.executeUpdate(
+                                "CREATE TABLE IF NOT EXISTS session_objects (path TEXT PRIMARY KEY,"
+                                        + " version INTEGER NOT NULL CHECK(version > 0), payload"
+                                        + " BLOB NOT NULL)");
+                    }
+                    if (INITIALIZED_DATABASES.size() > 1024) INITIALIZED_DATABASES.clear();
+                    INITIALIZED_DATABASES.add(database);
+                    return;
+                } catch (SQLException error) {
+                    if (!isRetryableBusy(error) || System.nanoTime() >= deadline) throw error;
+                    try {
+                        Thread.sleep(Math.min(100L, 10L * (attempt + 1)));
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw error;
+                    }
+                }
             }
-            schemaReady = true;
-            return connection;
-        } catch (SQLException error) {
-            try {
-                connection.close();
-            } catch (SQLException cleanup) {
-                error.addSuppressed(cleanup);
-            }
-            throw error;
         }
+    }
+
+    private static boolean isRetryableBusy(SQLException error) {
+        int code = error.getErrorCode() & 0xFF;
+        if (code == SQLiteErrorCode.SQLITE_BUSY.code
+                || code == SQLiteErrorCode.SQLITE_LOCKED.code) {
+            return true;
+        }
+        String message = error.getMessage();
+        return message != null
+                && (message.contains("SQLITE_BUSY") || message.contains("database is locked"));
     }
 
     private static boolean isUninitializedTable(SQLException error) {
@@ -114,19 +164,32 @@ final class SqliteSessionStorage implements AtomicSessionStorage {
     @Override
     public Map<String, Value> readAll(Collection<String> paths) {
         if (paths.isEmpty() || !Files.exists(database)) return Map.of();
-        // One connection for the whole batch: replay walks hundreds of segments, and per-read
-        // connection setup dominates that traversal on Windows.
-        try (var connection = connect(false);
-                var statement =
+        // One connection and batched IN queries: replay walks hundreds of segments, and per-row
+        // statements/locks dominate that traversal on Windows.
+        var list = paths instanceof List<String> existing ? existing : new ArrayList<>(paths);
+        try (var connection = connect(false)) {
+            var batch = new HashMap<String, Value>(list.size());
+            for (int start = 0; start < list.size(); start += READ_ALL_BATCH_SIZE) {
+                int end = Math.min(start + READ_ALL_BATCH_SIZE, list.size());
+                var placeholders = new StringBuilder(2 * (end - start));
+                for (int i = start; i < end; i++) {
+                    if (i > start) placeholders.append(',');
+                    placeholders.append('?');
+                }
+                try (var statement =
                         connection.prepareStatement(
-                                "SELECT path, version, payload FROM session_objects WHERE path"
-                                        + " = ?")) {
-            var batch = new HashMap<String, Value>();
-            for (String path : paths) {
-                statement.setString(1, path);
-                try (var result = statement.executeQuery()) {
-                    if (result.next())
-                        batch.put(path, new Value(result.getLong(2), result.getBytes(3)));
+                                "SELECT path, version, payload FROM session_objects WHERE path IN ("
+                                        + placeholders
+                                        + ")")) {
+                    for (int i = start; i < end; i++) {
+                        statement.setString(i - start + 1, list.get(i));
+                    }
+                    try (var result = statement.executeQuery()) {
+                        while (result.next())
+                            batch.put(
+                                    result.getString(1),
+                                    new Value(result.getLong(2), result.getBytes(3)));
+                    }
                 }
             }
             return Map.copyOf(batch);
@@ -187,7 +250,7 @@ final class SqliteSessionStorage implements AtomicSessionStorage {
                 return statement.executeUpdate() == 1;
             } catch (SQLException error) {
                 if (attempt == 0 && isUninitializedTable(error)) {
-                    schemaReady = false;
+                    INITIALIZED_DATABASES.remove(database);
                     continue;
                 }
                 throw new SessionLogException("Journal CAS failed: " + database, error);

@@ -287,4 +287,53 @@ class SessionExecutionIdentityTest {
             recorder.close();
         }
     }
+
+    @Test
+    void flushNowSkipsRedundantLeaseRenewalWhileLeaseIsFresh() {
+        var delegate =
+                new InMemorySessionLogStore().open(new SessionKey("u", "parent", "s"), context());
+        var renewals = new java.util.concurrent.atomic.AtomicInteger();
+        var counted =
+                new io.agentscope.core.session.SessionLog() {
+                    public Head head() {
+                        return delegate.head();
+                    }
+
+                    public Writer acquire(String owner, java.time.Duration lease) {
+                        return delegate.acquire(owner, lease);
+                    }
+
+                    public void renew(Writer writer, java.time.Duration lease) {
+                        renewals.incrementAndGet();
+                        delegate.renew(writer, lease);
+                    }
+
+                    public void release(Writer writer) {
+                        delegate.release(writer);
+                    }
+
+                    public List<io.agentscope.core.session.SessionEvent> readAfter(
+                            long seq, int limit) {
+                        return delegate.readAfter(seq, limit);
+                    }
+
+                    public Head commit(
+                            Writer writer,
+                            String id,
+                            long seq,
+                            List<io.agentscope.core.session.SessionEvent> events) {
+                        return delegate.commit(writer, id, seq, events);
+                    }
+                };
+        var recorder = new SessionRecorder(counted, "turn", "run", null);
+        try {
+            recorder.flushNow();
+            recorder.append("run/start", Map.of("executionRunId", "run"));
+            recorder.flushNow();
+            recorder.flushNow();
+            assertEquals(0, renewals.get());
+        } finally {
+            recorder.close();
+        }
+    }
 }

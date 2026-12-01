@@ -163,4 +163,19 @@ class SqliteSessionStorageTest {
                 new byte[] {1},
                 new LocalSessionStorage(directory).read("agents/a/session.json").bytes());
     }
+
+    @Test
+    void readAllReturnsBatchedEntriesAcrossLargeKeySets() {
+        var storage = new SqliteSessionStorage(directory);
+        var requested = new ArrayList<String>();
+        for (int i = 0; i < 620; i++) {
+            String key = "agents/a/commits/" + i + ".json";
+            assertTrue(storage.compareAndSet(key, 0, new byte[] {(byte) (i & 0xFF)}));
+            requested.add(key);
+        }
+        requested.add("agents/a/commits/missing.json");
+        var values = new SqliteSessionStorage(directory).readAll(requested);
+        assertEquals(620, values.size());
+        assertArrayEquals(new byte[] {(byte) (619 & 0xFF)}, values.get("agents/a/commits/619.json").bytes());
+    }
 }

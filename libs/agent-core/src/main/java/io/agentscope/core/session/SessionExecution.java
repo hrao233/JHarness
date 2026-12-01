@@ -93,8 +93,20 @@ public final class SessionExecution {
         opened = true;
     }
 
+    private boolean hasPendingStepInput(SessionInbox.Snapshot snapshot) {
+        for (var input : snapshot.commands()) {
+            if (snapshot.rejected().containsKey(input.id())
+                    || !(input.kind().equals("inject") || input.kind().equals("steer"))) continue;
+            if (input.kind().equals("steer") && !Objects.equals(input.turnId(), command.turnId()))
+                continue;
+            return true;
+        }
+        return false;
+    }
+
     /** Checkpoint messages before marking their commands consumed; retries deduplicate message IDs. */
     public void beforeStep(SessionRecorder recorder, AgentState state) {
+        if (!hasPendingStepInput(inbox.snapshot())) return;
         inbox.locked(
                 tx -> {
                     var applied = SessionTurns.read(log).applied();

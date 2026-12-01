@@ -15,7 +15,10 @@ Windows 本地项目助手。桌面窗口由 Electron 和 React 提供，Java �
 ### 输入栏与会话
 
 - 「＋」添加 UTF-8 文本、PNG/JPEG 截图、文件夹目录清单或项目 Skill。图片需要支持视觉输入的模型。文本单项上限 64 KiB，图片单项上限 5 MiB，每条消息最多 8 项。
-- Skill 放在项目的 `.agents/skills/<名称>/SKILL.md` 或 `skills/<名称>/SKILL.md`。插件放在 `plugins/<名称>/`，含 `.codex-plugin/plugin.json`，菜单可以选中插件的 Skill。应用将所选 Skill 正文作为本次消息的工作指引传给模型。
+- 在输入框键入 `/` 搜索 Skill 和插件，键入 `@` 还可以搜索项目文件。继续输入名称或工具名可以缩小结果，使用方向键和 Enter 或 Tab 选中。选中的 Skill 或插件 Skill 会附到当前消息，选中的已启用工具插件会填入使用请求。
+- 项目 Skill 放在 `.agents/skills/<名称>/SKILL.md` 或 `skills/<名称>/SKILL.md`。全局 Skill 放在 `%APPDATA%\JHarness\workspaces\skills\<名称>\SKILL.md`，可从「设置 → 通用」打开目录。全局和项目 Skill 都可以由桌面端和 CLI 的模型按需读取，也可以在桌面端用「＋」手动添加到消息。
+- 带 `.codex-plugin/plugin.json` 的插件 Skill 资源放入项目 `plugins/<名称>/` 或用户数据目录 `workspaces/plugins/<名称>/`，从桌面附件菜单选用。JHarness 工具插件使用 `jharness-plugin.json`，可选「所有项目」显式安装和启用。
+- 「设置 → 通用」可保存浅色、深色或跟随系统主题，并切换设置、侧栏和输入区的中英文显示。
 - 「Skills 与插件」可显式安装外部工具插件。插件目录需包含 `jharness-plugin.json`，安装后默认停用；启用后，下一轮 Agent 会在独立本地进程中调用其声明工具。协议和安全边界见 [外部工具插件](docs/plugins/external-tools.md)。
 - 仓库附带可选的 [Edge/Chrome 浏览器插件](examples/plugins/browser-cdp/README.md)，通过 DevTools Protocol 提供标签页、导航、正文提取、Bing 检索、元素点击、表单填写、等待、刷新和前进/后退；它不会进入默认发行包，也不会自动启用。
 - 「请求批准」会在修改或创建文件前暂停，可查看变更后批准或拒绝。「帮我批准」用当前配置的模型发起独立审查请求，只传本次任务和拟议改动。审查结论会显示在会话里，可自动批准或阻止，遇到不确定、超时或过大的变更会转人工。审查请求也会产生 API 用量。「完全访问权限」跳过审批，文件工具仍限制在项目目录内。
@@ -67,7 +70,7 @@ Agent 可以浏览目录、按名称查找、读取、编辑和新建项目内�
 
 ### 项目工具与记忆
 
-- `search_text` 搜索项目文本并返回路径、行号、扫描和跳过数量。单文件上限 8 MiB，每次搜索最多读取 64 MiB、检查 3000 个候选文件、遍历 32 层、返回 40 条命中。触及上限时可用 `path` 缩小到源码目录或单个文件继续搜索。`todo_write` 使用 AgentScope Core 的任务状态记录待办。`load_skill_through_path` 读取项目 Skill 的说明和资源。
+- `search_text` 搜索项目文本并返回路径、行号、扫描和跳过数量。单文件上限 8 MiB，每次搜索最多读取 64 MiB、检查 3000 个候选文件、遍历 32 层、返回 40 条命中。触及上限时可用 `path` 缩小到源码目录或单个文件继续搜索。`todo_write` 使用 AgentScope Core 的任务状态记录待办。`load_skill_through_path` 读取全局或项目 Skill 的说明和资源。
 - `web_fetch` 读取用户批准的 HTTP(S) 地址。若启动环境配置了 `TAVILY_API_KEY`，也可使用 `web_search`，每次会先显示并确认发送给 Tavily 的查询。
 - 原始会话继续保存在 AgentScope Session Log，`session_list`、`session_search` 和 `session_history` 可回查同项目的会话。会话变长时，Harness 压缩模型工作上下文，界面仍可读取原始对话。
 - `memory_save` 将项目事实保存到长期记忆和每日日志，`memory_search` 和 `memory_get` 可搜索并按行读取。左侧「项目记忆」可搜索长期记忆和每日日志、编辑长期记忆，以及阅读每日和归档日志。不同项目的记忆分别保存在 JHarness 用户数据中。

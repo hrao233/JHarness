@@ -19,6 +19,14 @@ function subagentLimit(settings, project) {
   return Number.isFinite(configured) ? Math.max(1, Math.min(8, Math.trunc(configured))) : 4;
 }
 
+function appearance(settings) {
+  const { theme, language } = settings.appearance || {};
+  return {
+    theme: ['light', 'dark', 'system'].includes(theme) ? theme : 'light',
+    language: ['zh-CN', 'en'].includes(language) ? language : 'zh-CN'
+  };
+}
+
 function readSettings(directory) {
   return readJson(path.join(directory, 'settings.json'), { projects: [] });
 }
@@ -128,5 +136,5 @@ function addProject(settings, directory, legacy) {
   return insertProject(settings, project);
 }
 
-module.exports = { subagentLimit, DEFAULT_WORKSPACE_DIRECTORY, DEFAULT_WORKSPACE_NAME, readSettings, updateSettings,
+module.exports = { appearance, subagentLimit, DEFAULT_WORKSPACE_DIRECTORY, DEFAULT_WORKSPACE_NAME, readSettings, updateSettings,
   findProject, legacyProject, defaultWorkspaceDirectory, ensureDefaultWorkspace, insertProject, addProject };

@@ -57,7 +57,8 @@ public final class ConversationRuntime implements AutoCloseable {
             Model model, Model auxiliary, boolean autoMemory, String permission,
             List<AgentTool> pluginTools, ExternalPluginManager pluginManager,
             BrowserHostRegistry browsers, boolean browserVision, AutomationStore automations,
-            String configFingerprint, BackgroundProcessManager backgroundProcesses, Model compactionModel) {
+            String configFingerprint, BackgroundProcessManager backgroundProcesses, Model compactionModel,
+            Path globalSkills) {
         boolean matchesConfiguration(String fingerprint) {
             return configFingerprint.equals(fingerprint);
         }
@@ -79,7 +80,7 @@ public final class ConversationRuntime implements AutoCloseable {
                 String configFingerprint) {
             this(workspace, project, context, message, task, model, auxiliary, autoMemory, permission,
                     pluginTools, pluginManager, browsers, browserVision, automations, configFingerprint, null,
-                    autoMemory ? auxiliary : model);
+                    autoMemory ? auxiliary : model, null);
         }
 
         public Request(

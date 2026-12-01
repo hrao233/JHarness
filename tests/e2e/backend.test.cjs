@@ -18,6 +18,10 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
   const skillFolder = path.join(projectPath, '.agents', 'skills', 'fixture');
   await mkdir(skillFolder, { recursive: true });
   await writeFile(path.join(skillFolder, 'SKILL.md'), '---\nname: fixture\ndescription: Fixture project procedure\n---\nSKILL-BODY-18');
+  const globalSkillFolder = path.join(data, 'skills', 'shared-fixture');
+  await mkdir(globalSkillFolder, { recursive: true });
+  await writeFile(path.join(globalSkillFolder, 'SKILL.md'),
+    '---\nname: shared-fixture\ndescription: Shared procedure\n---\nSHARED-SKILL-BODY');
   await writeFile(path.join(projectPath, 'README.md'), '# Fixture\r\nProject fact: ORCHID-27.\r\n');
   await writeFile(path.join(root, 'outside.txt'), 'untouched');
   let steps = [
@@ -626,12 +630,14 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
       ['search_text', { query: 'ORCHID-29' }],
       ['todo_write', { todos: [{ content: 'Check the fixture', status: 'in_progress', priority: 'medium' }] }],
       ['load_skill_through_path', { skillId: 'fixture_agents', path: 'SKILL.md' }],
+      ['load_skill_through_path', { skillId: 'shared-fixture_global', path: 'SKILL.md' }],
     ];
     await call('chat', { ...context, sessionId: randomUUID(), ...model, runId: memory,
       permission: 'full', message: '记住构建约定并搜索项目' });
     await waitEvent(memory, 'done');
     assert.match(JSON.stringify(requests.at(-1).body.messages), /README\.md:2/);
     assert.match(JSON.stringify(requests.at(-1).body.messages.filter(message => message.role === 'tool')), /SKILL-BODY-18/);
+    assert.match(JSON.stringify(requests.at(-1).body.messages.filter(message => message.role === 'tool')), /SHARED-SKILL-BODY/);
     assert.doesNotMatch(JSON.stringify(requests.at(-1).body.messages), /UNTRUSTED-PROJECT-MEMORY/);
     const savedMemory = await call('memoryList', context);
     assert.match(savedMemory.summary, /LOCAL-ORCHID/);
@@ -647,6 +653,16 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     await memoryExit;
     call = launch();
     assert.match((await call('memoryList', context)).summary, /LOCAL-ORCHID reviewed/);
+
+    const sharedSkillRun = randomUUID();
+    steps = [['load_skill_through_path', { skillId: 'shared-fixture_global', path: 'SKILL.md' }]];
+    const sharedSkillStart = requests.length;
+    await call('chat', { ...otherProject, ...model, sessionId: randomUUID(),
+      runId: sharedSkillRun, permission: 'durable', message: '使用共享 Skill' });
+    assert.equal((await waitEvent(sharedSkillRun, 'done')).data.status, 'completed');
+    assert.match(JSON.stringify(requests[sharedSkillStart].body.messages), /shared-fixture_global/);
+    assert.doesNotMatch(JSON.stringify(requests[sharedSkillStart].body.messages), /fixture_agents/);
+    assert.match(JSON.stringify(requests.at(-1).body.messages.filter(message => message.role === 'tool')), /SHARED-SKILL-BODY/);
 
     const recall = randomUUID();
     steps = [['memory_search', { query: 'LOCAL-ORCHID' }],

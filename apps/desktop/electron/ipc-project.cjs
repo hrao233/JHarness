@@ -151,8 +151,7 @@ function registerIpcProject({ handleMain, getWin, settings, call, changeProject,
   });
   handleMain('jh:project-parts', async (_, projectId) => {
     const project = settings().projects.find(item => item.id === projectId);
-    if (!project) return [];
-    return (await projectParts(project.directory)).map(({ text, ...part }) => ({ ...part, label: label(part) }));
+    return (await projectParts(project?.directory, { metadataOnly: true })).map(part => ({ ...part, label: label(part) }));
   });
   handleMain('jh:project-files', async (_, projectId) => {
     const project = settings().projects.find(item => item.id === projectId);

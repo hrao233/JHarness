@@ -850,7 +850,8 @@ public final class Backend {
         return new ConversationRuntime.Request(workspace(params), project, runtimeContext, message,
                 task, model, auxiliary, autoMemory, permission, List.copyOf(tools), local, browsers,
                 vision,
-                automations, fingerprint, backgroundProcesses, hasExplicitAux || autoMemory ? auxiliary : model);
+                automations, fingerprint, backgroundProcesses, hasExplicitAux || autoMemory ? auxiliary : model,
+                Files.createDirectories(dataDirectory.resolve("skills")));
     }
 
     private List<DurableApprovalStore.ApprovalRecord> listApprovals(JsonNode params) throws Exception {

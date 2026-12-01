@@ -133,6 +133,9 @@ final class ConversationToolkit {
                 .middleware(new ProjectContextMiddleware(request.project(), request.workspace(), request.permission()))
                 .maxIters(UNBOUNDED_STEPS);
         memory.configure(builder, request.auxiliary(), request.autoMemory());
+        if (request.globalSkills() != null) {
+            builder.skillRepository(new FileSystemSkillRepository(request.globalSkills(), false, "global", true));
+        }
         for (String location : List.of("skills", ".agents/skills")) {
             Path directory = request.project().resolve(location);
             if (Files.isDirectory(directory) && directory.toRealPath().startsWith(request.project())) {

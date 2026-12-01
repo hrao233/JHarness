@@ -1,4 +1,18 @@
-function registerIpcSettings({ handleMain, getWin, call, publicSettings, changeSettings, randomUUID, dialog, createMcpActions, modelInput, resolveEffort, safeStorage, subagentLimit }) {
+function registerIpcSettings({ handleMain, getWin, call, publicSettings, changeSettings, randomUUID, dialog,
+    createMcpActions, modelInput, resolveEffort, safeStorage, subagentLimit, appearance, userWorkspace, path, shell, mkdirSync }) {
+  handleMain('jh:set-appearance', (_, input) => {
+    const next = appearance({ appearance: input });
+    if (next.theme !== input?.theme || next.language !== input?.language) throw new Error('主题或语言选项无效。');
+    changeSettings(state => { state.appearance = next; });
+    return next;
+  });
+  handleMain('jh:open-global-resources', async (_, kind) => {
+    if (kind !== 'skills' && kind !== 'plugins') throw new Error('无效的资源类型。');
+    const folder = path.join(userWorkspace(), kind);
+    mkdirSync(folder, { recursive: true });
+    const error = await shell.openPath(folder);
+    if (error) throw new Error(error);
+  });
   handleMain('jh:external-plugins', (_, projectId) => call('listExternalPlugins', { projectId }));
   handleMain('jh:install-external-plugin', async (_, projectId) => {
     const result = await dialog.showOpenDialog(getWin(), {

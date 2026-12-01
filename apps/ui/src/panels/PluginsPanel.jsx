@@ -4,19 +4,18 @@ import { Plus, Power, Puzzle, RefreshCw, Trash2 } from 'lucide-react';
 export default function PluginsPanel({ panel, close, project, copy, addPart, busy, result, error, setGlobalPlugins, pluginProject, externalPlugins, mcpServers, pluginBusy, mcpForm, setMcpForm, installExternalPlugin, upgradeExternalPlugin, toggleExternalPlugin, uninstallExternalPlugin, saveMcpServer, mcpAction }) {
   return <>
     {panel === 'plugins' && <>
-      <div className="review-head"><span>项目资源与已安装工具</span>
+      <div className="review-head"><span>Skill、插件资源与已安装工具</span>
         <button type="button" className="secondary" disabled={!!pluginBusy}
           onClick={installExternalPlugin}><Plus size={15}/>{pluginProject ? "为当前项目安装" : "为所有项目安装"}</button>
       </div>
       <div className="nav-list plugin-list">
-        <div className="side-label">项目 Skill 与插件</div>
-        {!project && <p className="muted">打开项目后查看项目内资源。</p>}
-        {project && !result && !error && <p className="muted">正在读取项目…</p>}
-        {result?.map(part => <button key={part.kind + part.source} className="menu-row" disabled={busy}
+        <div className="side-label">可用 Skill 与插件资源</div>
+        {!result && !error && <p className="muted">正在读取资源…</p>}
+        {result?.map(part => <button key={(part.scope || '') + part.kind + part.source} className="menu-row" disabled={busy || !project}
           onClick={() => { addPart(part); close(); }}>
-          <Puzzle size={17}/><span className="menu-copy">{part.name}<small>{part.source}</small></span>
+          <Puzzle size={17}/><span className="menu-copy">{part.name}<small>{part.scope === 'global' ? '全局' : '项目'} · {part.source}</small></span>
         </button>)}
-        {project && result?.length === 0 && <p className="muted">当前项目还没有可用的 Skill 或插件。</p>}
+        {result?.length === 0 && <p className="muted">暂无可用的 Skill 或插件资源。</p>}
         <label className="side-label">外部插件范围 <select disabled={!!pluginBusy}
           value={pluginProject ? 'project' : 'global'} onChange={event => {
             setGlobalPlugins(event.target.value === 'global');

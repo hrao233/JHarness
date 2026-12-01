@@ -1,14 +1,42 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Globe, ChevronDown, ChevronRight, CircleHelp, FolderOpen, FolderPlus, House, MessageSquare, Plus, X, PanelLeft, PanelRight, Settings, SquarePen, Terminal, FileText } from 'lucide-react';
-import { ApprovalCard, Composer, InterruptedApprovals, TaskRecovery, effortLabels } from './Composer.jsx';
+import { ApprovalCard, Composer, InterruptedApprovals, TaskRecovery } from './Composer.jsx';
 import { Conversation, applyReviewEvent, applySubagentEvent, clearInterruptedDrafts, markSubagentStopped } from './Conversation.jsx';
 import { Navigation, NavigationPanel, inspectorTools } from './Navigation.jsx';
 import { MemoryPanel } from './MemoryPanel.jsx';
+import { SettingsDialog } from './SettingsDialog.jsx';
+import { translator } from './locale.js';
 import './style.css';
 
 const api = window.jharness;
+async function loadMentionResources(projectId) {
+  const [skills, localPlugins, globalPlugins] = await Promise.allSettled([
+    api.projectParts(projectId), api.externalPlugins(projectId), api.externalPlugins()
+  ]);
+  const local = localPlugins.value || [];
+  const localIds = new Set(local.map(plugin => plugin.id));
+  const registered = [
+    ...local.map(plugin => ({ ...plugin, scope: 'project' })),
+    ...(globalPlugins.value || []).filter(plugin => !localIds.has(plugin.id))
+      .map(plugin => ({ ...plugin, scope: 'global' }))
+  ];
+  return [
+    ...(skills.value || []),
+    ...registered.filter(plugin => plugin.enabled && plugin.tools?.length).map(plugin => ({
+      kind: 'tool-plugin', id: plugin.id, name: plugin.name || plugin.id, scope: plugin.scope,
+      tools: plugin.tools.map(tool => tool.name)
+    }))
+  ];
+}
+
+async function loadProjectFiles(projectId) {
+  try { return await api.projectFiles(projectId); }
+  catch { return []; }
+}
+
 const empty = { projects: [], models: [] };
+const defaultAppearance = { theme: 'light', language: 'zh-CN' };
 const errText = error => String(error.message || error).replace(/^Error invoking remote method '[^']+': Error: /, '');
 const suggestions = [
   ['梳理项目结构', '读一下 README，解释这个项目的结构。'],
@@ -59,7 +87,13 @@ function App() {
   const [phase, setPhase] = useState(null);
   const [usage, setUsage] = useState(null);
   const [notice, setNotice] = useState('');
-  const [showSettings, setShowSettings] = useState(false);
+  const [showSettings, setShowSettings] = useState(null);
+  const appearance = data.appearance || defaultAppearance;
+  const t = translator(appearance.language);
+  useEffect(() => {
+    document.documentElement.dataset.theme = appearance.theme;
+    document.documentElement.lang = appearance.language;
+  }, [appearance.theme, appearance.language]);
   const [showSidebar, setShowSidebar] = useState(() => localStorage.getItem('sidebarVisible') !== 'false');
   const [sidebarWidth, setSidebarWidth] = useState(() =>
     Math.min(420, Math.max(264, Number(localStorage.getItem('sidebarWidth')) || 272)));
@@ -436,7 +470,7 @@ function App() {
 
   function appendParts(entries) {
     setParts(previous => [...previous, ...entries.filter(part =>
-      !previous.some(old => part.id === old.id && part.source === old.source && part.kind === old.kind))].slice(0, 8));
+      !previous.some(old => part.id === old.id && part.source === old.source && part.kind === old.kind && part.scope === old.scope))].slice(0, 8));
   }
 
   async function attach(kind) {
@@ -471,15 +505,6 @@ function App() {
       const entries = await api.attachPaths(project.id, paths.slice(0, 8));
       if (selection.current === target && entries?.length) appendParts(entries);
     } catch (error) { setNotice(errText(error)); }
-  }
-
-  async function loadProjectFiles(projectId) {
-    if (!projectId || !api?.projectFiles) return [];
-    try {
-      return await api.projectFiles(projectId);
-    } catch {
-      return [];
-    }
   }
 
   async function copy(text) {
@@ -560,7 +585,7 @@ function App() {
     const text = draft.trim() || (parts.length ? '请查看附加内容。' : '');
     if (!text || rerunLock.current || loading) return;
     if (!running.current && (task || taskPending || taskError)) return;
-    if (!model?.hasKey) return setShowSettings(true);
+    if (!model?.hasKey) return setShowSettings('models');
     if (!project) return openProject();
     setNotice('');
     if (running.current) {
@@ -631,7 +656,7 @@ function App() {
     const target = selection.current;
     if (!text || !running.current || !durable || parts.length || loading
       || !target?.session || !project) return;
-    if (!model?.hasKey) return setShowSettings(true);
+    if (!model?.hasKey) return setShowSettings('models');
     const id = crypto.randomUUID();
     setNotice('');
     try {
@@ -721,7 +746,7 @@ function App() {
     const target = selection.current;
     if (!target?.session || !pending || running.current || cancelRequest.current === target) return;
     if (pending.uncertain && !Object.keys(outcomes).length) return;
-    if (!model?.hasKey) return setShowSettings(true);
+    if (!model?.hasKey) return setShowSettings('models');
     const id = crypto.randomUUID();
     const reservation = { id, selection: target, submitting: true, resumed: true, turnId: pending.turnId };
     running.current = reservation;
@@ -805,28 +830,28 @@ function App() {
 
   const sidebarToggle = <button className="shell-icon" onClick={toggleSidebar}
     aria-expanded={showSidebar} aria-controls="project-sidebar" aria-keyshortcuts="Control+B"
-    title={(showSidebar ? '收起' : '展开') + '侧栏 (Ctrl+B)'}><PanelLeft size={18}/></button>;
+    title={showSidebar ? t('收起侧栏 (Ctrl+B)', 'Hide sidebar (Ctrl+B)') : t('展开侧栏 (Ctrl+B)', 'Show sidebar (Ctrl+B)')}><PanelLeft size={18}/></button>;
 
   return <div className={'app' + (showSidebar ? '' : ' sidebar-hidden') + (docked ? ' with-inspector' : '')}
     style={{ '--sidebar-width': sidebarWidth + 'px' }}>
-    <aside id="project-sidebar" className="sidebar" aria-label="项目和会话" hidden={!showSidebar}>
+    <aside id="project-sidebar" className="sidebar" aria-label={t('项目和会话', "Projects and chats")} hidden={!showSidebar}>
       <div className="brand"><span className="mark"><Terminal size={16}/></span><strong>JHarness</strong>{sidebarToggle}</div>
       <div className="sidebar-scroll">
-        <button className="side-action new-chat" disabled={!!run} title="新建会话 (Ctrl+N)"
-          onClick={() => newSession(project)}><SquarePen size={17}/>新建会话<kbd>Ctrl N</kbd></button>
-        <Navigation project={project} openPanel={setPanel}/>
-        <div className="side-section"><div className="view-switch" role="group" aria-label="会话列表视图">
-          <button aria-pressed={sessionView === 'project'} onClick={() => setSessionView('project')}>项目</button>
-          <button aria-pressed={sessionView === 'recent'} onClick={() => setSessionView('recent')}>最近会话</button>
+        <button className="side-action new-chat" disabled={!!run} title={t('新建会话 (Ctrl+N)', "New chat (Ctrl+N)")}
+          onClick={() => newSession(project)}><SquarePen size={17}/>{t('新建会话', "New chat")}<kbd>Ctrl N</kbd></button>
+        <Navigation t={t} project={project} openPanel={setPanel}/>
+        <div className="side-section"><div className="view-switch" role="group" aria-label={t('会话列表视图', "Chat list view")}>
+          <button aria-pressed={sessionView === 'project'} onClick={() => setSessionView('project')}>{t('项目', "Projects")}</button>
+          <button aria-pressed={sessionView === 'recent'} onClick={() => setSessionView('recent')}>{t('最近会话', "Recent chats")}</button>
         </div>
-          <button className="shell-icon" aria-label="打开项目" title="打开项目 (Ctrl+O)"
+          <button className="shell-icon" aria-label={t('打开项目', "Open project")} title={t('打开项目 (Ctrl+O)', "Open project (Ctrl+O)")}
             disabled={!!run} onClick={openProject}><FolderPlus size={16}/></button>
         </div>
         {defaultOnly && <button className="side-action add-folder" disabled={!!run}
-          onClick={openProject}><Plus size={15}/>打开项目文件夹</button>}
+          onClick={openProject}><Plus size={15}/>{t('打开项目文件夹', "Open project folder")}</button>}
         <div className="projects">
           {sessionView === 'recent' && <section className="recent">
-            {!recent.length && <p className="side-label">还没有最近会话</p>}
+            {!recent.length && <p className="side-label">{t('还没有最近会话', "No recent chats")}</p>}
             {recent.map(({ p, s }) => <button className={'session recent-session' + (selected?.session === s.id ? ' selected' : '')} disabled={!!run} key={s.id}
               onClick={() => select(p, s)} title={p.name + ' / ' + s.title}>
               <MessageSquare size={14}/><span>{s.title}</span></button>)}
@@ -840,10 +865,11 @@ function App() {
               <button title={p.directory}
                 className={'project-name' + (p.isDefault ? ' default' : '')} disabled={!!run}
                 onClick={() => select(p, p.sessions[0])}>
-                {p.isDefault ? <House size={15}/> : <FolderOpen size={15}/>}<span>{p.name}</span>
+                {p.isDefault ? <House size={15}/> : <FolderOpen size={15}/>}
+                <span>{p.isDefault ? t(p.name, 'Default workspace') : p.name}</span>
               </button>
               <button className="project-add" disabled={!!run} aria-label={'在 ' + p.name + ' 新建会话'}
-                title="在此项目中新建会话" onClick={() => newSession(p)}><Plus size={16}/></button>
+                title={t('在此项目中新建会话', "New chat in this project")} onClick={() => newSession(p)}><Plus size={16}/></button>
             </div>
             {!collapsed[p.id] && p.sessions.map(s => <button key={s.id} disabled={!!run}
               className={'session ' + (selected?.session === s.id ? 'selected' : '')}
@@ -851,9 +877,9 @@ function App() {
           </div>)}
         </div>
       </div>
-      <button className="side-action sidebar-settings" aria-label="设置" onClick={() => setShowSettings(true)}>
-        <Settings size={17}/>设置</button>
-      <div className="sidebar-grip" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical"
+      <button className="side-action sidebar-settings" aria-label={t('设置', 'Settings')} onClick={() => setShowSettings('general')}>
+        <Settings size={17}/>{t('设置', 'Settings')}</button>
+      <div className="sidebar-grip" role="separator" aria-label={t('调整侧栏宽度', "Resize sidebar")} aria-orientation="vertical"
         aria-valuemin={264} aria-valuemax={420} aria-valuenow={sidebarWidth} tabIndex={0}
         onPointerDown={event => { event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); }}
         onPointerMove={event => {
@@ -868,14 +894,15 @@ function App() {
     </aside>
     <main>
       <header><div className="crumb">{!showSidebar && <>{sidebarToggle}
-        <button className="shell-icon" title="新建会话 (Ctrl+N)" disabled={!!run} onClick={() => newSession(project)}><SquarePen size={17}/></button></>}
-        <span title={project?.directory}>{project?.name || '工作台'}</span>
-        {defaultWorkspace && <button className="shell-icon crumb-open" aria-label="打开默认工作区目录"
-          title="在资源管理器中打开默认工作区" onClick={openProjectDirectory}><FolderOpen size={14}/></button>}
-        <ChevronRight size={15}/><strong>{session?.title || '新会话'}</strong></div>
+        <button className="shell-icon" title={t('新建会话 (Ctrl+N)', "New chat (Ctrl+N)")} disabled={!!run} onClick={() => newSession(project)}><SquarePen size={17}/></button></>}
+        <span title={project?.directory}>{defaultWorkspace ? t(project.name, 'Default workspace')
+          : project?.name || t('工作台', 'Workspace')}</span>
+        {defaultWorkspace && <button className="shell-icon crumb-open" aria-label={t('打开默认工作区目录', "Open default workspace folder")}
+          title={t('在资源管理器中打开默认工作区', "Open default workspace in File Explorer")} onClick={openProjectDirectory}><FolderOpen size={14}/></button>}
+        <ChevronRight size={15}/><strong>{session?.title || t('新会话', "New chat")}</strong></div>
         <button className={'shell-icon browser-shortcut' + (browserBusy ? ' active' : '')} disabled={!project}
-          aria-label="内置浏览器" title="内置浏览器" onClick={() => setPanel(panel === 'browser' ? null : 'browser')}><Globe size={18}/></button>
-        <button className="shell-icon" disabled={!project} aria-label="工作区工具" title="工作区工具"
+          aria-label={t('内置浏览器', "Built-in browser")} title={t('内置浏览器', "Built-in browser")} onClick={() => setPanel(panel === 'browser' ? null : 'browser')}><Globe size={18}/></button>
+        <button className="shell-icon" disabled={!project} aria-label={t('工作区工具', "Workspace tools")} title={t('工作区工具', "Workspace tools")}
           aria-expanded={inspectorTools.includes(panel)}
           onClick={() => setPanel(inspectorTools.includes(panel) ? null : session ? 'context' : 'review')}>
           <PanelRight size={18}/></button>
@@ -883,27 +910,27 @@ function App() {
       <Conversation key={session?.id || project?.id || 'empty'} items={items} sessionId={session?.id}
         status={run && !approvals.length ? (phase
           ? '第 ' + phase.step + ' 步 · '
-            + ({ acting: '执行工具', reasoning: '请求模型', summary: '整理本轮结果' }[phase.phase] || '执行中')
+            + ({ acting: t('执行工具', "Running tools"), reasoning: t('请求模型', "Calling model"), summary: t('整理本轮结果', "Preparing result") }[phase.phase] || t('执行中', "Running"))
             + (usage?.sessionId === session?.id && usage.totalTokens > 0
               ? ` · 已用 ${usage.totalTokens.toLocaleString()} tokens`
                 + (usage.cachedTokens > 0 ? `（缓存命中 ${usage.cachedTokens.toLocaleString()}）` : '')
               : '')
-          : '正在准备…') : null}
+          : t('正在准备…', "Getting ready…")) : null}
         copy={copy} quote={run || loading ? null : quote} saved={bookmarks} onSave={saveBookmark}
         onFork={run || loading ? null : forkMessage}
         openLink={project ? openBrowserLink : null}
         run={run} jump={jump} scroll={scroll} stopSubagent={stopSubagent}>
           {!items.length && !loading && <div className="welcome">
             <div className="welcome-icon">{defaultWorkspace ? <House size={30} strokeWidth={1.8}/> : <Terminal size={30} strokeWidth={1.8}/>}</div>
-            <h1>{project ? (defaultWorkspace ? '默认工作区已就绪' : '从哪里开始？') : '打开项目，开始工作'}</h1>
+            <h1>{project ? (defaultWorkspace ? t('默认工作区已就绪', "Default workspace is ready") : t('从哪里开始？', "Where should we start?")) : t('打开项目，开始工作', "Open a project to get started")}</h1>
             <p>{project ? (defaultWorkspace
-              ? '直接开始一段自由对话，或在这里处理临时脚本、资料与网页调研。'
-              : project.name) : '选择本机文件夹，开始一段项目会话。'}</p>
+              ? t('直接开始一段自由对话，或在这里处理临时脚本、资料与网页调研。', "Start a chat, try a script, or research a topic here.")
+              : project.name) : t('选择本机文件夹，开始一段项目会话。', "Choose a local folder to start a project chat.")}</p>
             {project ? <div className="suggestions">{(defaultWorkspace ? defaultWorkspaceSuggestions : suggestions).map(([label, text]) =>
               <button key={text} onClick={() => { setDraft(text); document.querySelector('.composer textarea')?.focus(); }}><FileText size={15}/>{label}</button>)}</div>
-              : <button className="primary" onClick={openProject}><FolderOpen size={16}/>选择文件夹</button>}
+              : <button className="primary" onClick={openProject}><FolderOpen size={16}/>{t('选择文件夹', "Choose folder")}</button>}
           </div>}
-          {loading && <p className="muted">正在加载会话…</p>}
+          {loading && <p className="muted">{t('正在加载会话…', "Loading chat…")}</p>}
       </Conversation>
       <div className="bottom"><div className="composer-wrap">
         {!run && !task && !taskPending && !taskError && !loading && !!uncovered?.length &&
@@ -911,8 +938,8 @@ function App() {
             <span>尚未被最近命令覆盖的文件：{uncovered.join('、')}</span>
             {lastCommand && <button type="button" className="secondary" disabled={!!rerunning}
               title={lastCommand.command} onClick={() => rerunCommand(latestReport, lastCommand)}>
-              {rerunning === lastCommand.id ? '重新运行中…' : '重新运行最近命令'}</button>}
-            <button type="button" className="secondary" onClick={() => setPanel('reports')}>任务报告</button>
+              {rerunning === lastCommand.id ? t('重新运行中…', "Rerunning…") : t('重新运行最近命令', "Rerun latest command")}</button>}
+            <button type="button" className="secondary" onClick={() => setPanel('reports')}>{t('任务报告', "Task report")}</button>
           </div>}
         {!!approvals.length && <div className="approvals">{approvals.map(item =>
           <ApprovalCard key={item.id} item={item} openBrowser={() => setPanel('browser')} decide={decide}/>)}</div>}
@@ -922,165 +949,42 @@ function App() {
           blocked={cancelingTask} resume={resumeTask} cancel={cancelTask}
           refresh={refreshLease}/>}
         {taskError && <div className="notice" role="alert">无法读取任务状态。{taskError}
-          <button type="button" onClick={() => loadTask(selection.current)}>重试</button></div>}
+          <button type="button" onClick={() => loadTask(selection.current)}>{t('重试', "Retry")}</button></div>}
         {project && <InterruptedApprovals key={project.id} projectId={project.id} api={api} errorText={errText}/>}
         {notice && <div className="notice" role="alert"><CircleHelp size={16}/>{notice}
-          <button aria-label="关闭提示" onClick={() => setNotice('')}><X size={15}/></button></div>}
-        <Composer draft={draft} setDraft={setDraft} project={project} loading={loading}
+          <button aria-label={t('关闭提示', "Dismiss notice")} onClick={() => setNotice('')}><X size={15}/></button></div>}
+        <Composer t={t} draft={draft} setDraft={setDraft} project={project} loading={loading}
           sendBlocked={!!rerunning || !!task || taskPending || !!taskError} run={run} send={send} stop={stop}
           canSteer={!!run && !starting} queueTask={durable ? queueTask : null} changingPermission={starting}
           parts={parts} remove={part => setParts(previous => previous.filter(value => value !== part))}
           attach={attach} pasteImage={pasteImage} dropFiles={dropFiles} loadProjectFiles={loadProjectFiles}
-          availableParts={availableParts} loadParts={loadParts} addPart={part => appendParts([part])}
+          availableParts={availableParts} loadParts={loadParts} loadMentionResources={loadMentionResources}
+          addPart={part => appendParts([part])}
           permission={perm} setPermission={changePermission} durable={durable} setDurable={setDurable} models={data.models} modelId={modelId} model={model}
           defaultModelId={data.defaultModelId} effort={effectiveEffort} setEffort={setEffort} fast={effectiveFast} setFast={setFast}
-          selectModel={id => { setModelId(id); setEffort(''); setFast(false); }} settings={() => setShowSettings(true)}/>
+          selectModel={id => { setModelId(id); setEffort(''); setFast(false); }} settings={() => setShowSettings('models')}/>
       </div></div>
     </main>
     {panel === 'memory' && project && <MemoryPanel project={project} busy={!!run} errorText={errText}
       api={api} close={() => setPanel(null)} onAuto={enabled => setData(previous => ({ ...previous,
         projects: previous.projects.map(p => p.id === project.id ? { ...p, autoMemory: enabled } : p) }))}/>}
-    {panel && panel !== 'memory' && <NavigationPanel settingsOpen={showSettings} docked={docked} switchTool={setPanel} key={panel + '/' + project?.id} panel={panel} close={() => setPanel(null)} projects={data.projects}
+    {panel && panel !== 'memory' && <NavigationPanel settingsOpen={!!showSettings} docked={docked} switchTool={setPanel} key={panel + '/' + project?.id} panel={panel} close={() => setPanel(null)} projects={data.projects}
       openLink={openBrowserLink} modelId={modelId}
       reports={reports} reportError={reportError} refreshReports={refreshReports}
       rerunning={rerunning} rerunCommand={rerunCommand}
       project={project} session={session} bookmarks={bookmarks} openChat={openChat} removeBookmark={removeBookmark}
       copy={copy} addPart={part => appendParts([part])} busy={!!run} api={api} errorText={errText}
       onWorktreesChanged={worktreesChanged} openWorktree={target => select(target, target.sessions[0])}/>}
-    {showSettings && <ModelSettings limit={data.subagentLimit || 4} onLimit={state => setData(state)} models={data.models} defaultModelId={data.defaultModelId} auxModelId={data.auxModelId} selectedId={model?.id}
-      close={() => setShowSettings(false)} onSave={({ savedModelId, ...state }) => {
+    {showSettings && <SettingsDialog api={api} t={t} errorText={errText} initialTab={showSettings}
+      appearance={appearance} onAppearance={next => setData(state => ({ ...state, appearance: next }))}
+      limit={data.subagentLimit || 4} onLimit={state => setData(state)} models={data.models} defaultModelId={data.defaultModelId} auxModelId={data.auxModelId} selectedId={model?.id}
+      close={() => setShowSettings(null)} onSave={({ savedModelId, ...state }) => {
         setData(state);
         setModelId(savedModelId);
         setEffort('');
         setFast(false);
       }}/>}
   </div>;
-}
-
-function modelForm(value, defaultModelId) {
-  return { id: value?.id || '', provider: value?.provider || 'deepseek', baseUrl: value?.baseUrl || '',
-    model: value?.model || 'deepseek-flash', key: '', makeDefault: !defaultModelId || value?.id === defaultModelId,
-    fastTier: value?.fastTier ?? '', efforts: value?.efforts
-      || ['minimal', 'low', 'medium', 'high', 'xhigh'] };
-}
-
-function ModelSettings({ models, defaultModelId, auxModelId, selectedId, close, onSave, limit, onLimit }) {
-  const [limitValue, setLimitValue] = useState(String(limit));
-  async function saveLimit() {
-    try {
-      const state = await api.setSubagentLimit(Number(limitValue));
-      onLimit(state);
-      setLimitValue(String(state.subagentLimit));
-    } catch (error) { setFailed(true); setStatus(errText(error)); }
-  }
-  const [auxId, setAuxId] = useState(auxModelId || '');
-  const [form, setForm] = useState(() => modelForm(models.find(value => value.id === selectedId), defaultModelId));
-  const [status, setStatus] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const [testEffort, setTestEffort] = useState('');
-  const [testFast, setTestFast] = useState(false);
-  const panel = useRef(null);
-  const compatible = form.provider === 'compatible';
-  const levels = compatible ? form.efforts : ['none', 'low', 'high', 'max'];
-  const selectedTestEffort = levels.includes(testEffort) ? testEffort : levels.includes('high') ? 'high' : levels[0];
-  const value = models.find(item => item.id === form.id);
-  const keepKey = value?.hasKey && value.provider === form.provider && (!compatible || value.baseUrl === form.baseUrl.trim());
-
-  useEffect(() => { panel.current.showModal(); }, []);
-
-  function edit(field, value) {
-    setStatus('');
-    setForm(previous => ({ ...previous, [field]: value }));
-  }
-
-  async function execute(save) {
-    setBusy(true);
-    setFailed(false);
-    setStatus('');
-    try {
-      const next = await (save ? api.saveModel({ ...form, auxModelId: auxId }) : api.testModel({ ...form, testEffort: selectedTestEffort,
-        testFast: compatible && !!form.fastTier && testFast }));
-      if (save) {
-        onSave(next);
-        close();
-      } else setStatus('连接成功 · ' + next.model);
-    } catch (error) {
-      setFailed(true);
-      setStatus(errText(error));
-    } finally { setBusy(false); }
-  }
-
-  return <dialog ref={panel} className="dialog" onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
-    <div className="dialog-head"><h2>模型设置</h2><button aria-label="关闭" disabled={busy} onClick={close}><X size={18}/></button></div>
-    <div><label>子代理并发上限（1–8）
-      <input type="number" min="1" max="8" value={limitValue} onChange={event => setLimitValue(event.target.value)}/>
-    </label><button type="button" className="secondary" onClick={saveLimit}>保存并发上限</button></div>
-    <form onSubmit={event => { event.preventDefault(); void execute(true); }}>
-      {!!models.length && <label>配置<select value={form.id} disabled={busy} onChange={event => {
-        const id = event.target.value;
-        setStatus('');
-        setTestEffort('');
-        setTestFast(false);
-        setForm(modelForm(models.find(item => item.id === id), defaultModelId));
-      }}><option value="">添加模型</option>{models.map(item =>
-        <option value={item.id} key={item.id}>{item.model} · {item.provider === 'deepseek' ? 'DeepSeek 官方' : item.baseUrl}</option>)}
-      </select></label>}
-      {!!models.length && <label>辅助模型（记忆整理、上下文压缩、自动审查与提交说明）<select
-        value={auxId} disabled={busy} onChange={event => setAuxId(event.target.value)}>
-        <option value="">沿用当前模型策略</option>
-        {models.map(item => <option key={item.id} value={item.id}>{item.model} · {item.baseUrl}</option>)}
-      </select></label>}
-      <label>服务商<select value={form.provider} disabled={busy} onChange={event => {
-        const provider = event.target.value;
-        setStatus('');
-        setTestEffort('');
-        setTestFast(false);
-        setForm(previous => ({ ...previous, provider, key: '', baseUrl: value?.provider === provider ? value.baseUrl : '',
-          model: value?.provider === provider ? value.model : provider === 'deepseek' ? 'deepseek-flash' : '' }));
-      }}><option value="deepseek">DeepSeek 官方</option><option value="compatible">OpenAI 兼容接口</option></select></label>
-      {compatible ? <>
-        <label>Base URL<input required type="url" placeholder="https://api.example.com/v1" value={form.baseUrl}
-          onChange={event => edit('baseUrl', event.target.value)}/></label>
-        <label>模型 ID<input required value={form.model} onChange={event => edit('model', event.target.value)}/></label>
-        <label>服务商快速档位<select value={form.fastTier} onChange={event => {
-          edit('fastTier', event.target.value);
-          setTestFast(false);
-        }}>
-          <option value="">关闭</option><option value="fast">fast</option><option value="priority">priority</option>
-        </select></label>
-        <details className="effort-config"><summary>配置服务商支持的推理强度</summary>
-          <div>{Object.entries(effortLabels).map(([id, label]) =>
-            <label className="check-row" key={id}><input type="checkbox" checked={form.efforts.includes(id)}
-              onChange={event => {
-                edit('efforts', event.target.checked ? [...form.efforts, id] : form.efforts.filter(value => value !== id));
-                if (testEffort === id) setTestEffort('');
-              }}/>{label}</label>)}</div>
-        </details>
-      </> : <label>模型<select value={form.model} onChange={event => edit('model', event.target.value)}>
-        <option value="deepseek-flash">DeepSeek Flash</option>
-        <option value="deepseek-v4-pro">DeepSeek V4 Pro</option>
-      </select></label>}
-      <label>API Key<input type="password" autoComplete="off" required={!keepKey} value={form.key}
-        placeholder={keepKey ? '已保存，留空继续使用' : '粘贴 API Key'} onChange={event => edit('key', event.target.value)}/></label>
-      <label className="check-row"><input type="checkbox" checked={form.makeDefault}
-        disabled={!defaultModelId || form.id === defaultModelId}
-        onChange={event => edit('makeDefault', event.target.checked)}/>设为默认模型</label>
-      <details className="effort-config"><summary>连接测试选项</summary>
-        {!!levels.length && <label>测试推理强度<select value={selectedTestEffort} onChange={event => setTestEffort(event.target.value)}>
-          {levels.map(level =>
-            <option key={level} value={level}>{effortLabels[level]}</option>)}
-        </select></label>}
-        {compatible && form.fastTier && <label className="check-row"><input type="checkbox" checked={testFast}
-          onChange={event => setTestFast(event.target.checked)}/>测试快速档位</label>}
-      </details>
-      {status && <p className={failed ? 'error-text' : 'success-text'} role="status">{status}</p>}
-      <div className="dialog-actions">
-        <button type="button" className="secondary" disabled={busy} onClick={() => execute(false)}>测试连接</button>
-        <button className="primary" disabled={busy}>{busy ? '处理中…' : '保存'}</button>
-      </div>
-    </form>
-  </dialog>;
 }
 
 createRoot(document.getElementById('root')).render(<App/>);

@@ -226,7 +226,20 @@ async function smokeConversationStage(stage, fixture) {
     settingsButton.click();
     const dialog = await waitFor(
       () => document.querySelector('dialog[open]'), 'Model settings dialog did not open');
-    setValue(dialog.querySelector('select'), HTMLSelectElement.prototype, 'compatible', 'change');
+    const lightBackground = getComputedStyle(document.querySelector('.app')).backgroundColor;
+    const [theme, language] = dialog.querySelectorAll('select');
+    setValue(theme, HTMLSelectElement.prototype, 'dark', 'change');
+    await waitFor(() => theme.value === 'dark' && !theme.disabled && document.documentElement.dataset.theme === 'dark'
+      && getComputedStyle(document.querySelector('.app')).backgroundColor !== lightBackground, 'Dark theme did not apply');
+    setValue(language, HTMLSelectElement.prototype, 'en', 'change');
+    await waitFor(() => !language.disabled && document.documentElement.lang === 'en'
+      && dialog.querySelector('h2').innerText === 'Settings'
+      && document.querySelector('.composer textarea').placeholder.includes('drop files'), 'English did not apply');
+    setValue(language, HTMLSelectElement.prototype, 'zh-CN', 'change');
+    await waitFor(() => !language.disabled && document.documentElement.lang === 'zh-CN', 'Chinese did not apply');
+    button(dialog, '模型与子代理').click();
+    const provider = await waitFor(() => dialog.querySelector('select[name="provider"]'), 'Model provider selector missing');
+    setValue(provider, HTMLSelectElement.prototype, 'compatible', 'change');
     const endpoint = await waitFor(
       () => dialog.querySelector('input[type="url"]'), 'Compatible provider did not expose its endpoint');
     setValue(endpoint, HTMLInputElement.prototype, fixture.endpoint);
@@ -252,6 +265,28 @@ async function smokeConversationStage(stage, fixture) {
     ask.click();
     const input = await waitFor(
       () => document.querySelector('.composer textarea:not(:disabled)'), 'Composer did not open the project');
+    const mention = text => Array.from(document.querySelectorAll('.mention-menu [role="option"]'))
+      .find(option => option.innerText.includes(text));
+    const key = value => input.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true }));
+    setValue(input, HTMLTextAreaElement.prototype, '/review-g');
+    await waitFor(() => mention('review-guide')?.innerText.includes('全局'), 'Global Skill was missing from slash search');
+    key('Enter');
+    await waitFor(() => !input.value && document.querySelector('.attachment[title*="review-guide"]'),
+      'Slash selection did not attach the global Skill');
+    document.querySelector('.attachment button[aria-label="移除 review-guide"]').click();
+    setValue(input, HTMLTextAreaElement.prototype, '@report-check');
+    (await waitFor(() => mention('Report Helper / report-check'), 'Plugin Skill was missing from @ search')).click();
+    await waitFor(() => document.querySelector('.attachment[title*="report-check"]'), 'Plugin Skill was not attached');
+    document.querySelector('.attachment button[aria-label="移除 Report Helper / report-check"]').click();
+    setValue(input, HTMLTextAreaElement.prototype, '@README');
+    await waitFor(() => mention('README.md'), 'Project file was missing from @ search');
+    key('Tab');
+    await waitFor(() => input.value === '@README.md ', 'Project file reference was not completed');
+    setValue(input, HTMLTextAreaElement.prototype, '/plugin_echo');
+    (await waitFor(() => mention('Fixture Echo'), 'Enabled tool plugin was missing from slash search')).click();
+    await waitFor(() => input.value.includes('Fixture Echo') && input.value.includes('plugin_echo'),
+      'Tool plugin selection did not fill the draft');
+    await window.jharness.uninstallExternalPlugin('fixture.echo');
     setValue(input, HTMLTextAreaElement.prototype, fixture.prompt);
     const submit = await waitFor(() => send() && !send().disabled && send(), 'Prompt could not be submitted');
     submit.click();
@@ -311,6 +346,7 @@ async function smokeConversationStage(stage, fixture) {
   const result = { prompt: document.querySelector('.user-msg').innerText, reply: reply(fixture.reply).innerText.trim(),
     session: saved.innerText.trim(), project: (await fixtureProject()).name, url: location.href };
   if (stage === 'reopen') {
+    await waitFor(() => document.documentElement.dataset.theme === 'dark', 'Dark theme was not restored on restart');
     button(document.querySelector('.view-switch'), '项目').click();
     const fixtureEntry = await fixtureProject();
     const fixtureRow = () => Array.from(document.querySelectorAll('.project'))

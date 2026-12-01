@@ -41,6 +41,27 @@ test('import native file selections and find local skill and plugin instructions
       { kind: 'skill', name: 'inspect', text: 'Inspect the project.' },
       { kind: 'plugin', name: 'Examples / summary', text: 'Summarize the project.' }
     ]);
+    await file('skills/shared/SKILL.md', 'Local instructions.');
+    await file('user/skills/shared/SKILL.md', 'Global instructions.');
+    await file('user/plugins/example/.codex-plugin/plugin.json', JSON.stringify({ name: 'Global examples' }));
+    await file('user/plugins/example/skills/summary/SKILL.md', 'Global plugin instructions.');
+    const combined = await projectParts(root, path.join(root, 'user'));
+    assert.deepEqual(combined.filter(part => part.name === 'shared').map(({ scope, source, text }) =>
+      [scope, source, text]), [
+      [undefined, path.join('skills', 'shared', 'SKILL.md'), 'Local instructions.'],
+      ['global', path.join('skills', 'shared', 'SKILL.md'), 'Global instructions.']
+    ]);
+    assert.ok(combined.some(part => part.kind === 'plugin' && part.scope === 'global'
+      && part.text === 'Global plugin instructions.'));
+    for (let index = 0; index < 55; index++) {
+      await file('user/skills/extra-' + String(index).padStart(2, '0') + '/SKILL.md', 'Extra instructions ' + index);
+    }
+    const catalog = await projectParts(root, path.join(root, 'user'), { metadataOnly: true });
+    assert.equal(catalog.filter(part => part.scope === 'global' && part.kind === 'skill').length, 56);
+    const lateSkill = catalog.find(part => part.name === 'extra-54');
+    assert.equal(lateSkill.text, undefined);
+    const scoped = await projectParts(root, path.join(root, 'user'), { requested: [lateSkill] });
+    assert.deepEqual(scoped, [{ ...lateSkill, text: 'Extra instructions 54' }]);
   } finally {
     assert.equal(path.dirname(path.resolve(root)), path.resolve(tmpdir()));
     await rm(root, { recursive: true, force: true });

@@ -6,12 +6,12 @@ const { randomUUID } = require('node:crypto');
 const { existsSync, mkdirSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
 const { createMcpActions } = require('./mcp-confirmation.cjs');
-const { importAttachment, projectParts, label } = require('./context-parts.cjs');
+const { importAttachment, projectParts: listSkillParts, label } = require('./context-parts.cjs');
 const { createManager } = require('./worktree-manager.cjs');
 const maintenance = require('./data-maintenance.cjs');
 const { createStore: createAutomationStore } = require('./automation-store.cjs');
 const { readSettings, updateSettings, findProject, legacyProject, addProject,
-  ensureDefaultWorkspace, insertProject, subagentLimit } = require(
+  ensureDefaultWorkspace, insertProject, subagentLimit, appearance } = require(
   app.isPackaged ? '../shared/settings-store.cjs' : '../../shared/settings-store.cjs');
 const git = promisify(execFile);
 
@@ -28,6 +28,8 @@ let bookmarkMigration;
 let worktreeManager;
 
 const attachments = new Map();
+const userWorkspace = () => path.join(dataDirectory, 'workspaces');
+const projectParts = (directory, options) => listSkillParts(directory, userWorkspace(), options);
 const effortValues = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const deepseekEfforts = ['none', 'low', 'high', 'max'];
 const automationScheduler = require('./automation-scheduler.cjs').createAutomationScheduler({
@@ -100,7 +102,8 @@ function publicSettings() {
     ...model, fastTier: fastTier(model), effortLevels: effortLevels(model), initialEffort: resolveEffort(model),
     hasKey: Boolean(encryptedKey)
   }));
-  return { projects: state.projects, models, defaultModelId: state.defaultModelId, auxModelId: state.auxModelId || '', subagentLimit: subagentLimit(state) };
+  return { projects: state.projects, models, defaultModelId: state.defaultModelId, auxModelId: state.auxModelId || '',
+    subagentLimit: subagentLimit(state), appearance: appearance(state) };
 }
 
 function migrateBookmarks() {
@@ -205,7 +208,8 @@ function register() {
     path, changeSettings, randomUUID, insertProject, app, maintenance, dialog, shell, automationScheduler,
     syncAutomationSessions, launchAutomationRun, findProject, addProject, legacyProject, subagentLimit,
     getDataDirectory: () => dataDirectory, openBlankSession, existsSync, writeFileSync, importAttachment,
-    projectParts, label, attachments, createMcpActions, modelInput, resolveEffort, safeStorage };
+    projectParts, label, attachments, createMcpActions, modelInput, resolveEffort, safeStorage,
+    appearance, userWorkspace, mkdirSync };
   require('./ipc-browser.cjs').registerIpcBrowser(ipcContext);
   require('./ipc-workspace.cjs').registerIpcWorkspace(ipcContext);
   require('./ipc-project.cjs').registerIpcProject(ipcContext);

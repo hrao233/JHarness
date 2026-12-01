@@ -167,7 +167,7 @@ async function importAttachment(target, kind, project) {
   return { name, kind: 'folder', text: prefix + '\n' + await folderListing(target) };
 }
 
-async function projectParts(root) {
+async function skillParts(root, scope, { metadataOnly = false, requested } = {}) {
   const parts = [];
   const realRoot = await fs.realpath(root);
   async function inside(target) {
@@ -181,22 +181,27 @@ async function projectParts(root) {
   async function scan(folder, plugin) {
     let directories;
     try { directories = await entries(await inside(folder)); } catch { return; }
-    for (const entry of directories.filter(value => value.isDirectory() && visible(value)).slice(0, 50)) {
+    for (const entry of directories.filter(value => value.isDirectory() && visible(value))) {
       try {
         const skill = await inside(path.join(folder, entry.name, 'SKILL.md'));
         const name = plugin ? plugin + ' / ' + entry.name : entry.name;
-        const text = await readText(skill);
-        parts.push({ name, kind: plugin ? 'plugin' : 'skill',
-          source: path.relative(realRoot, skill), text });
+        const part = { name, kind: plugin ? 'plugin' : 'skill',
+          source: path.relative(realRoot, skill), ...(scope === 'global' && { scope }) };
+        if (requested && !requested.some(item =>
+          item.source === part.source && item.kind === part.kind && item.scope === part.scope)) continue;
+        if (metadataOnly) {
+          if (!(await fs.stat(skill)).isFile()) continue;
+        } else part.text = await readText(skill);
+        parts.push(part);
       } catch { /* Skip absent or unreadable skill instructions. */ }
     }
   }
-  await scan(path.join(root, '.agents', 'skills'));
+  if (scope !== 'global') await scan(path.join(root, '.agents', 'skills'));
   await scan(path.join(root, 'skills'));
   let plugins;
   const folder = path.join(root, 'plugins');
   try { plugins = await entries(await inside(folder)); } catch { return parts; }
-  for (const entry of plugins.filter(value => value.isDirectory() && visible(value)).slice(0, 30)) {
+  for (const entry of plugins.filter(value => value.isDirectory() && visible(value))) {
     const directory = path.join(folder, entry.name);
     try {
       const file = await inside(path.join(directory, '.codex-plugin', 'plugin.json'));
@@ -209,6 +214,16 @@ async function projectParts(root) {
     } catch { /* Ignore entries without a valid local plugin manifest. */ }
   }
   return parts;
+}
+
+async function projectParts(root, userWorkspace, options) {
+  const local = root ? await skillParts(root, 'project', options) : [];
+  if (!userWorkspace) return local;
+  try { return local.concat(await skillParts(userWorkspace, 'global', options)); }
+  catch (error) {
+    if (error.code === 'ENOENT') return local;
+    throw error;
+  }
 }
 
 const label = part => ({ file: '文件', folder: '文件夹', image: '图片', skill: 'Skill', plugin: '插件 Skill' }[part.kind]

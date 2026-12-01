@@ -92,7 +92,7 @@ export function NavigationPanel({ panel, close, projects, project, bookmarks, op
     setError('');
     const read = panel === 'plugins'
       ? Promise.all([
-        project ? api.projectParts(project.id) : Promise.resolve([]),
+        api.projectParts(project?.id),
         api.externalPlugins(pluginProject),
         api.mcpServers ? api.mcpServers(pluginProject) : Promise.resolve([])
       ]).then(([parts, plugins, mcp]) => {

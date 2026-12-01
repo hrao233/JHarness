@@ -202,6 +202,20 @@ async function verifyRecoverableTask(data) {
 async function verifyDesktopConversation(data) {
   const directory = path.join(data, 'project');
   await mkdir(directory, { recursive: true });
+  await writeFile(path.join(directory, 'README.md'), 'Project file for mention search.');
+  const shared = path.join(data, 'workspaces');
+  const skill = path.join(shared, 'skills', 'review-guide');
+  const plugin = path.join(directory, 'plugins', 'report-helper');
+  await mkdir(skill, { recursive: true });
+  await mkdir(path.join(plugin, '.codex-plugin'), { recursive: true });
+  await mkdir(path.join(plugin, 'skills', 'report-check'), { recursive: true });
+  await writeFile(path.join(skill, 'SKILL.md'),
+    '---\nname: review-guide\ndescription: A shared test skill\n---\nReview the fixture.');
+  await writeFile(path.join(plugin, '.codex-plugin', 'plugin.json'), JSON.stringify({ name: 'Report Helper' }));
+  await writeFile(path.join(plugin, 'skills', 'report-check', 'SKILL.md'), 'Check the fixture report.');
+  await writeFile(path.join(shared, 'external-plugins.json'), JSON.stringify([{
+    id: 'fixture.echo', enabled: true, directory: path.resolve(__dirname, '../fixtures/plugin-echo')
+  }]));
   await writeFile(path.join(data, 'settings.json'), JSON.stringify({
     models: [],
     projects: [{ id: randomUUID(), name: 'Conversation smoke project', directory, sessions: [] }]

@@ -11,11 +11,11 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
     try {
       const requested = Array.isArray(options.parts) ? options.parts : [];
       if (requested.length > 8) throw new Error('每条消息最多附加 8 项。');
-      const local = requested.some(part => part.source) ? await projectParts(selected.projectPath) : [];
+      const skills = requested.some(part => part.source) ? await projectParts(selected.projectPath, { requested }) : [];
       const parts = requested.map(part => {
         const attachment = attachments.get(part.id);
         const item = attachment?.projectId === projectId ? attachment
-          : local.find(value => value.source === part.source && value.kind === part.kind);
+          : skills.find(value => value.source === part.source && value.kind === part.kind && value.scope === part.scope);
         if (!item) throw new Error('附件已失效，请重新添加。');
         if (item.image && model.provider === 'deepseek' && model.model !== 'deepseek-flash') {
           throw new Error('当前 DeepSeek 官方模型不接受图片。请选择 DeepSeek Flash。');

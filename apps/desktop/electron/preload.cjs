@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld('jharness', {
   openBrowser: (project, url) => ipcRenderer.invoke('jh:browser-open', project, url),
   state: () => ipcRenderer.invoke('jh:state'),
   setSubagentLimit: value => ipcRenderer.invoke('jh:set-subagent-limit', value),
+  setAppearance: appearance => ipcRenderer.invoke('jh:set-appearance', appearance),
+  openGlobalResources: kind => ipcRenderer.invoke('jh:open-global-resources', kind),
   openProject: () => ipcRenderer.invoke('jh:project'),
   openProjectDirectory: project => ipcRenderer.invoke('jh:project-open-directory', project),
   newSession: (project, preferredId) => ipcRenderer.invoke('jh:session', project, preferredId),

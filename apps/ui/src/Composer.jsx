@@ -1,77 +1,65 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
+import { chinese } from './locale.js';
+import { findMention, rankMentions } from './composer-mentions.js';
 import { ArrowUp, Check, ChevronDown, ChevronRight, Compass, FileText, FolderOpen, Hand, History, Image, ListPlus, Paperclip, Plus,
   TriangleAlert, Puzzle, ShieldAlert, ShieldCheck, Square, X, Zap } from 'lucide-react';
 
 const permissionOptions = [
-  { id: 'plan', label: '规划模式', description: '只读探索代码库并输出实施方案（PLAN.md），不修改项目文件', Icon: Compass },
-  { id: 'ask', label: '请求批准', description: '每次修改文件、运行命令或调用外部工具前询问', Icon: Hand },
-  { id: 'assist', label: '帮我批准', description: '用当前模型单独审查拟议文件改动；不确定或运行命令时由你决定', Icon: ShieldCheck },
-  { id: 'create', label: '创造模式', description: '让助手编写工具插件，经你批准后安装并启用', Icon: Puzzle },
-  { id: 'full', label: '完全访问权限', description: '自动允许项目内文件操作、命令运行、网络请求与外部插件，无需逐次批准', Icon: ShieldAlert }
+  { id: 'plan', label: ['规划模式', 'Plan'], description: ['只读探索代码库并输出实施方案（PLAN.md），不修改项目文件', 'Explore the project and propose a plan without editing files.'], Icon: Compass },
+  { id: 'ask', label: ['请求批准', 'Ask'], description: ['每次修改文件、运行命令或调用外部工具前询问', 'Ask before edits, commands, and external tool calls.'], Icon: Hand },
+  { id: 'assist', label: ['帮我批准', 'Assist'], description: ['用当前模型单独审查拟议文件改动；不确定或运行命令时由你决定', 'Review edits with the model and ask when unsure or running commands.'], Icon: ShieldCheck },
+  { id: 'create', label: ['创造模式', 'Create'], description: ['让助手编写工具插件，经你批准后安装并启用', 'Install tool plugins after your approval.'], Icon: Puzzle },
+  { id: 'full', label: ['完全访问权限', 'Full access'], description: ['自动允许项目内文件操作、命令运行、网络请求与外部插件，无需逐次批准', 'Automatically allow project file operations, commands, network requests, and external plugins.'], Icon: ShieldAlert }
 ];
 export const effortLabels = { none: '关闭', minimal: '最低', low: '低', medium: '中',
   high: '高', xhigh: '很高', max: '极高' };
+const englishEffortLabels = { none: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium',
+  high: 'High', xhigh: 'Very high', max: 'Maximum' };
+export const effortLabel = (t, id) => t(effortLabels[id], englishEffortLabels[id]);
 const partIcons = { file: FileText, folder: FolderOpen, image: Image, skill: FileText, plugin: Puzzle };
 
-function detectAtToken(text, cursor) {
-  const head = text.slice(0, cursor ?? text.length);
-  const match = /(?:^|\s)@([^\s@]*)$/.exec(head);
-  if (!match) return null;
-  const query = match[1];
-  const atIndex = head.length - query.length - 1;
-  return { query, start: atIndex, end: cursor ?? text.length };
-}
-
-function rankFiles(files, query) {
-  if (!files?.length) return [];
-  const q = query.toLowerCase();
-  if (!q) return files.slice(0, 8);
-  const scored = [];
-  for (const file of files) {
-    const lower = file.toLowerCase();
-    const slash = lower.lastIndexOf('/');
-    const base = slash >= 0 ? lower.slice(slash + 1) : lower;
-    let score = -1;
-    if (base.startsWith(q)) score = 0;
-    else if (base.includes(q)) score = 1;
-    else if (lower.includes(q)) score = 2;
-    else {
-      let qi = 0;
-      for (let i = 0; i < lower.length && qi < q.length; i++) {
-        if (lower[i] === q[qi]) qi++;
-      }
-      if (qi === q.length) score = 3;
-    }
-    if (score >= 0) scored.push({ file, score, len: file.length });
-  }
-  scored.sort((a, b) => a.score - b.score || a.len - b.len || a.file.localeCompare(b.file));
-  return scored.slice(0, 8).map(entry => entry.file);
-}
-
-export function Composer({ draft, setDraft, project, loading, sendBlocked, run, send, stop, parts, remove, attach,
-    pasteImage, dropFiles, loadProjectFiles,
+export function Composer({ t = chinese, draft, setDraft, project, loading, sendBlocked, run, send, stop, parts, remove, attach,
+    pasteImage, dropFiles, loadProjectFiles, loadMentionResources,
     availableParts, loadParts, addPart, permission, setPermission, durable, setDurable, models, modelId, model,
     defaultModelId, effort, setEffort, fast, setFast, selectModel, settings, canSteer, queueTask, changingPermission }) {
   const [menu, setMenu] = useState(null);
   const [confirmFullAccess, setConfirmFullAccess] = useState(false);
-  const [atState, setAtState] = useState(null);
-  const [atIndex, setAtIndex] = useState(0);
+  const [mention, setMention] = useState(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionResources, setMentionResources] = useState(null);
   const [fileCache, setFileCache] = useState({ projectId: null, files: null });
   const [dragging, setDragging] = useState(false);
   const dragDepth = useRef(0);
   const box = useRef(null);
   const inputRef = useRef(null);
   const permissionButton = useRef(null);
+  const menuId = useId();
+  const projectId = project?.id;
   const choice = permissionOptions.find(option => option.id === permission) || permissionOptions.find(option => option.id === 'assist');
   const levels = model?.effortLevels || [];
   const tick = Math.max(0, levels.indexOf(effort));
-  const atMatches = atState && fileCache.projectId === project?.id && fileCache.files
-    ? rankFiles(fileCache.files, atState.query)
-    : [];
+  const searchOpen = !!mention && !!projectId && !run && !loading;
+  const searchFiles = searchOpen && mention.trigger === '@';
+  const files = fileCache.projectId === projectId ? fileCache.files : null;
+  const resources = mentionResources?.projectId === projectId ? mentionResources?.entries : null;
+  const fileMatches = searchFiles && files ? rankMentions(files, mention.query) : [];
+  const resourceMatches = searchOpen && resources ? rankMentions(resources.filter(item =>
+    item.kind === 'tool-plugin' || parts.length < 8), mention.query) : [];
+  const matches = [...fileMatches, ...resourceMatches];
+  const mentionGroups = [
+    { label: t('项目文件', 'Project files'), entries: fileMatches, offset: 0 },
+    { label: t('Skill 与插件', 'Skills and plugins'), entries: resourceMatches, offset: fileMatches.length }
+  ];
+  const selectedIndex = Math.min(mentionIndex, matches.length - 1);
+  const selectedId = selectedIndex >= 0 ? menuId + '-' + selectedIndex : undefined;
+  const searchPending = searchOpen && ((searchFiles && loadProjectFiles && !files) || (loadMentionResources && !resources));
 
   useEffect(() => {
     function dismiss(event) {
-      if (!box.current?.contains(event.target)) setMenu(null);
+      if (!box.current?.contains(event.target)) {
+        setMenu(null);
+        setMention(null);
+      }
     }
     function keydown(event) {
       if (event.key === 'Escape' && menu) {
@@ -94,29 +82,66 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
 
   useEffect(() => {
     setMenu(null);
-    setAtState(null);
-  }, [project?.id, run]);
+    setMention(null);
+  }, [projectId, run, loading]);
 
   useEffect(() => {
-    if (!atState || !project?.id || !loadProjectFiles) return;
-    if (fileCache.projectId === project.id && fileCache.files) return;
+    if (!searchFiles || !loadProjectFiles || fileCache.projectId === projectId) return;
     let active = true;
-    const pid = project.id;
-    loadProjectFiles(pid).then(files => {
-      if (active) setFileCache({ projectId: pid, files: Array.isArray(files) ? files : [] });
+    loadProjectFiles(projectId).then(files => {
+      if (active) setFileCache({ projectId, files: (Array.isArray(files) ? files : []).map(file => ({
+        kind: 'project-file', name: file, terms: [file.split(/[\\/]/).at(-1)]
+      })) });
     });
     return () => { active = false; };
-  }, [atState, project?.id, loadProjectFiles, fileCache.projectId, fileCache.files]);
+  }, [searchFiles, projectId, loadProjectFiles, fileCache.projectId]);
 
-  function applyAtSelection(selectedFile) {
-    if (!atState) return;
-    const prefix = draft.slice(0, atState.start);
-    const suffix = draft.slice(atState.end);
-    const replacement = '@' + selectedFile + (suffix.startsWith(' ') ? '' : ' ');
+  useEffect(() => {
+    if (!searchOpen || !loadMentionResources) return;
+    let active = true;
+    loadMentionResources(projectId).then(entries => {
+      if (active) setMentionResources({ projectId, entries: entries.map(item => ({
+        ...item, terms: item.kind === 'tool-plugin' ? [item.id, ...item.tools] : [item.source]
+      })) });
+    });
+    return () => { active = false; };
+  }, [searchOpen, projectId, loadMentionResources]);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    document.getElementById(selectedId)?.scrollIntoView({ block: 'nearest' });
+  }, [selectedId]);
+
+  function updateMention(text, caret) {
+    const token = !run && projectId ? findMention(text, caret) : null;
+    if (token) {
+      if (!mention) setMentionResources(null);
+      setMenu(null);
+    }
+    setMention(token);
+    setMentionIndex(0);
+  }
+
+  function applyMention(item) {
+    if (!mention || !item) return;
+    const prefix = draft.slice(0, mention.start);
+    const suffix = draft.slice(mention.end);
+    let replacement;
+    if (item.kind === 'project-file') {
+      replacement = '@' + item.name;
+    } else if (item.kind === 'tool-plugin') {
+      const tools = item.tools.join(', ');
+      replacement = t(`请使用 ${item.name} 插件（工具 ${tools}）。`, `Use the ${item.name} plugin (tools ${tools}).`);
+    } else {
+      const { terms, ...part } = item;
+      addPart(part);
+      replacement = '';
+    }
+    if (replacement && !/^\s/.test(suffix)) replacement += ' ';
     const nextDraft = (prefix + replacement + suffix).slice(0, 16000);
-    const caret = prefix.length + replacement.length;
+    const caret = Math.min(prefix.length + replacement.length, nextDraft.length);
     setDraft(nextDraft);
-    setAtState(null);
+    setMention(null);
     requestAnimationFrame(() => {
       if (inputRef.current) {
         inputRef.current.focus();
@@ -145,6 +170,7 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
   }
 
   function toggle(next) {
+    setMention(null);
     setMenu(menu === next ? null : next);
     if (next === 'add' && menu !== 'add') void loadParts();
   }
@@ -204,87 +230,104 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
 
   return <><form className={'composer' + (dragging ? ' dragging' : '')} ref={box}
     onDragEnter={handleDragEnter} onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}
-    onSubmit={event => { setMenu(null); void send(event); }}>
-    {dragging && <div className="drop-overlay" aria-live="polite">松开鼠标即可添加文件、图片或文件夹</div>}
+    onSubmit={event => { setMenu(null); setMention(null); void send(event); }}>
+    {dragging && <div className="drop-overlay" aria-live="polite">{t('松开鼠标即可添加文件、图片或文件夹', "Drop to attach files, images, or folders")}</div>}
     {!!parts.length && <div className="attachment-list">{parts.map(part => {
       const Icon = partIcons[part.kind];
-      return <span className="attachment" key={part.id || part.kind + part.source} title={part.source || part.name}>
+      return <span className="attachment" key={part.id || (part.scope || '') + part.kind + part.source} title={part.source || part.name}>
         <Icon size={15}/><span>{part.name}</span>
         <button type="button" aria-label={'移除 ' + part.name} disabled={!!run} onClick={() => remove(part)}><X size={14}/></button>
       </span>;
     })}</div>}
-    {atState && !!atMatches.length && <div className="popover at-file-menu" role="listbox" aria-label="引用项目文件">
-      <div className="menu-label">引用项目文件（@path）</div>
-      {atMatches.map((file, idx) => <button type="button" role="option" key={file}
-        aria-selected={idx === atIndex}
-        className={'menu-row' + (idx === atIndex ? ' at-selected' : '')}
-        onMouseDown={event => { event.preventDefault(); applyAtSelection(file); }}>
-        <FileText size={16}/><span className="menu-copy">{file}</span>
-      </button>)}
+    {searchOpen && <div className="popover mention-menu" id={menuId} role="listbox"
+      aria-label={searchFiles ? t('搜索文件、Skill 和插件', 'Search files, skills, and plugins')
+        : t('搜索 Skill 和插件', 'Search skills and plugins')} aria-busy={!!searchPending}>
+      {mentionGroups.filter(group => group.entries.length).map(group => <div key={group.label} role="group" aria-label={group.label}>
+        <div className="menu-label">{group.label}</div>
+        {group.entries.map((item, index) => {
+          const number = group.offset + index;
+          const Icon = item.kind === 'tool-plugin' ? Puzzle : partIcons[item.kind] || FileText;
+          const type = { skill: 'Skill', plugin: t('插件 Skill', 'Plugin skill'), 'tool-plugin': t('工具插件', 'Tool plugin') }[item.kind];
+          return <button type="button" role="option" tabIndex={-1} id={menuId + '-' + number}
+            key={item.kind + (item.scope || '') + (item.id || item.source || item.name)}
+            aria-selected={number === selectedIndex} className="menu-row"
+            onMouseDown={event => event.preventDefault()} onClick={() => applyMention(item)}>
+            <Icon size={16}/><span className="menu-copy">{item.name}
+              {type && <small>{type} · {item.scope === 'global' ? t('全局', 'Global') : t('项目', 'Project')}</small>}
+            </span>
+          </button>;
+        })}
+      </div>)}
+      {!matches.length && <div className="menu-empty" role="status">{searchPending ? t('正在搜索…', 'Searching…')
+        : parts.length >= 8 ? t('没有匹配项，附件已达 8 项。', 'No matches. The 8-attachment limit has been reached.')
+          : t('没有匹配项。', 'No matches.')}</div>}
     </div>}
     <textarea ref={inputRef} rows="2" maxLength={16000} value={draft}
-      placeholder={!project ? '先打开项目文件夹' : run ? (queueTask ? '补充当前任务，或排队后续任务' : '补充当前任务，Enter 发送')
-        : '和 JHarness 一起工作（输入 @ 引用项目文件，拖放文件或 Ctrl+V 粘贴截图）'}
-      aria-label="消息" disabled={!project || loading}
+      placeholder={!project ? t('先打开项目文件夹', "Open a project folder first") : run ? (queueTask ? t('补充当前任务，或排队后续任务', "Steer the current task or queue a follow-up") : t('补充当前任务，Enter 发送', "Steer this task and press Enter to send"))
+        : t('输入 @ 引用项目文件，用 / 搜索 Skill 或插件，拖放文件或 Ctrl+V 粘贴截图',
+          'Type @ for project files, / for skills or plugins, drop files, or paste screenshots with Ctrl+V')}
+      aria-label={t('消息', "Message")} aria-controls={searchOpen ? menuId : undefined}
+      aria-activedescendant={selectedId} disabled={!project || loading}
       onPaste={handlePaste}
       onChange={event => {
         const value = event.target.value;
-        const caret = event.target.selectionStart;
         setDraft(value);
-        const token = !run ? detectAtToken(value, caret) : null;
-        setAtState(token);
-        setAtIndex(0);
+        updateMention(value, event.target.selectionStart);
       }}
       onClick={event => {
-        if (!run) setAtState(detectAtToken(event.currentTarget.value, event.currentTarget.selectionStart));
+        updateMention(event.currentTarget.value, event.currentTarget.selectionStart);
       }}
       onKeyDown={event => {
-        if (atState && atMatches.length) {
-          if (event.key === 'ArrowDown') {
-            event.preventDefault();
-            setAtIndex(current => (current + 1) % atMatches.length);
-            return;
-          }
-          if (event.key === 'ArrowUp') {
-            event.preventDefault();
-            setAtIndex(current => (current - 1 + atMatches.length) % atMatches.length);
-            return;
-          }
-          if ((event.key === 'Enter' || event.key === 'Tab') && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            applyAtSelection(atMatches[Math.min(atIndex, atMatches.length - 1)]);
-            return;
-          }
+        if (event.nativeEvent.isComposing) return;
+        if (searchOpen) {
           if (event.key === 'Escape') {
             event.preventDefault();
-            setAtState(null);
+            setMention(null);
+            return;
+          }
+          if (matches.length && ['ArrowDown', 'ArrowUp'].includes(event.key)) {
+            event.preventDefault();
+            const delta = event.key === 'ArrowDown' ? 1 : -1;
+            setMentionIndex((selectedIndex + delta + matches.length) % matches.length);
+            return;
+          }
+          if (!event.shiftKey && matches.length && ['Enter', 'Tab'].includes(event.key)) {
+            event.preventDefault();
+            applyMention(matches[selectedIndex]);
+            return;
+          }
+          if (!event.shiftKey && event.key === 'Enter' && searchPending) {
+            event.preventDefault();
             return;
           }
         }
-        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+        if (event.key === 'Enter' && !event.shiftKey) {
           setMenu(null);
-          setAtState(null);
+          setMention(null);
           void send(event);
         }
       }}/>
     <div className="compose-actions">
       <div className="action-group">
         <div className="menu-anchor">
-          <button type="button" className="compose-button icon-button" title="添加文件、Skill 或插件" aria-label="添加文件、Skill 或插件"
+          <button type="button" className="compose-button icon-button" title={t('添加文件、Skill 或插件', "Add files, skills, or plugins")} aria-label={t('添加文件、Skill 或插件', "Add files, skills, or plugins")}
             aria-expanded={menu === 'add'} disabled={!project || !!run} onClick={() => toggle('add')}><Plus size={21}/></button>
-          {menu === 'add' && <div className="popover add-menu" aria-label="添加">
-            <div className="menu-label">添加</div>
-            <button type="button" className="menu-row" onClick={() => chooseFile('file')}><Paperclip size={17}/>文件</button>
-            <button type="button" className="menu-row" onClick={() => chooseFile('folder')}><FolderOpen size={17}/>文件夹</button>
-            <button type="button" className="menu-row" onClick={() => chooseFile('image')}><Image size={17}/>图片</button>
+          {menu === 'add' && <div className="popover add-menu" aria-label={t('添加', "Add")}>
+            <div className="menu-label">{t('添加', "Add")}</div>
+            <button type="button" className="menu-row" onClick={() => chooseFile('file')}><Paperclip size={17}/>{t('文件', "Files")}</button>
+            <button type="button" className="menu-row" onClick={() => chooseFile('folder')}><FolderOpen size={17}/>{t('文件夹', "Folders")}</button>
+            <button type="button" className="menu-row" onClick={() => chooseFile('image')}><Image size={17}/>{t('图片', "Images")}</button>
             {['skill', 'plugin'].map(kind => {
               const entries = availableParts?.filter(part => part.kind === kind);
               const Icon = partIcons[kind];
               return <React.Fragment key={kind}>
-                <div className="menu-label">{kind === 'skill' ? 'Skills' : '插件'}</div>
-                {entries?.length ? entries.map(part => <button type="button" className="menu-row" key={part.source}
-                  onClick={() => { addPart(part); setMenu(null); }}><Icon size={17}/>{part.name}</button>)
-                  : <div className="menu-empty">{entries ? '当前项目暂无可用' + (kind === 'skill' ? ' Skill' : '插件') : '正在加载…'}</div>}
+                <div className="menu-label">{kind === 'skill' ? 'Skills' : t('插件', "Plugins")}</div>
+                {entries?.length ? entries.map(part => <button type="button" className="menu-row" key={(part.scope || '') + part.source}
+                  onClick={() => { addPart(part); setMenu(null); }}><Icon size={17}/>{part.name}
+                  {part.scope === 'global' && <small className="muted">{t('全局', 'Global')}</small>}</button>)
+                  : <div className="menu-empty">{entries
+                    ? (kind === 'skill' ? t('暂无可用 Skill', 'No skills available') : t('暂无可用插件资源', 'No plugin resources available'))
+                    : t('正在加载…', 'Loading…')}</div>}
               </React.Fragment>;
             })}
           </div>}
@@ -292,21 +335,21 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
         <div className="menu-anchor">
           <button type="button" ref={permissionButton} className="compose-button permission-button" disabled={!!run && changingPermission}
             aria-expanded={menu === 'permission'} onClick={() => toggle('permission')}>
-            <choice.Icon size={17}/>{choice.label}
+            <choice.Icon size={17}/>{t(...choice.label)}
           </button>
-          {menu === 'permission' && <div className="popover permission-menu" aria-label="选择审批方式">
-            <div className="menu-label">应如何批准操作？</div>
+          {menu === 'permission' && <div className="popover permission-menu" aria-label={t('选择审批方式', "Select approval mode")}>
+            <div className="menu-label">{t('应如何批准操作？', "How should actions be approved?")}</div>
             {permissionOptions.map(({ id, label, description, Icon }) =>
               <button type="button" className={'menu-row mode-' + id} key={id} aria-pressed={id === permission}
                 onClick={() => choosePermission(id)}>
-                <Icon size={19}/><span className="menu-copy">{label}<small>{description}</small></span>
+                <Icon size={19}/><span className="menu-copy">{t(...label)}<small>{t(...description)}</small></span>
                 {id === permission && <Check size={18}/>}
               </button>)}
           </div>}
         </div>
         {setDurable && <button type="button" className="compose-button durable-button"
-          title={durable ? '可续跑已开启：支持排队后续任务，中断或挂起后可无缝继续（可与任意审批模式组合）' : '开启可续跑：支持排队后续任务与断电续跑，可与任意审批模式同时开启'}
-          aria-label="可续跑模式" aria-pressed={!!durable} disabled={!project || !!run}
+          title={durable ? t('可续跑已开启：支持排队后续任务，中断或挂起后可无缝继续（可与任意审批模式组合）', "Resumable runs are on. You can queue follow-ups and resume interrupted tasks.") : t('开启可续跑：支持排队后续任务与断电续跑，可与任意审批模式同时开启', "Enable task queues and recovery after interruption.")}
+          aria-label={t('可续跑模式', "Resumable mode")} aria-pressed={!!durable} disabled={!project || !!run}
           onClick={() => setDurable(!durable)}>
           <History size={16}/>可续跑
         </button>}
@@ -314,82 +357,82 @@ export function Composer({ draft, setDraft, project, loading, sendBlocked, run, 
       <div className="action-group">
         {!!model && <div className="menu-anchor">
           <button type="button" className="compose-button icon-button speed-button"
-            title={fast ? '快速模式已开启' : '设置生成速度'} aria-label="设置生成速度"
+            title={fast ? t('快速模式已开启', "Fast mode is on") : t('设置生成速度', "Set generation speed")} aria-label={t('设置生成速度', "Set generation speed")}
             aria-expanded={menu === 'speed'} aria-pressed={fast} disabled={!!run} onClick={() => toggle('speed')}>
             <Zap size={17}/>
           </button>
-          {menu === 'speed' && <div className="popover speed-menu right-menu" aria-label="生成速度">
-            <div className="menu-label">生成速度</div>
+          {menu === 'speed' && <div className="popover speed-menu right-menu" aria-label={t('生成速度', "Generation speed")}>
+            <div className="menu-label">{t('生成速度', "Generation speed")}</div>
             <button type="button" className="menu-row" aria-pressed={!fast}
               onClick={() => { setFast(false); setMenu(null); }}>
-              <span className="menu-copy">标准<small>使用服务商的默认处理档位</small></span>{!fast && <Check size={17}/>}
+              <span className="menu-copy">{t('标准', "Standard")}<small>{t('使用服务商的默认处理档位', "Use the provider's default tier")}</small></span>{!fast && <Check size={17}/>}
             </button>
             {model.fastTier ? <button type="button" className="menu-row" aria-pressed={fast}
               onClick={() => { setFast(true); setMenu(null); }}>
-              <span className="menu-copy">快速<small>请求服务商快速档位，可能有额外用量费用</small></span>{fast && <Check size={17}/>}
+              <span className="menu-copy">{t('快速', "Fast")}<small>{t('请求服务商快速档位，可能有额外用量费用', "The provider may charge extra for its fast tier")}</small></span>{fast && <Check size={17}/>}
             </button> : <div className="menu-empty">{model.provider === 'deepseek'
-              ? 'DeepSeek 官方接口未提供独立快速档位。'
-              : '到模型设置配置服务商支持的快速档位。'}</div>}
+              ? t('DeepSeek 官方接口未提供独立快速档位。', "The official DeepSeek API does not offer a separate fast tier.")
+              : t('到模型设置配置服务商支持的快速档位。', "Set a supported fast tier in model settings.")}</div>}
           </div>}
         </div>}
         <div className="menu-anchor">
-          <button type="button" className="compose-button model-button" title="选择推理强度（Ctrl+Shift+M）"
+          <button type="button" className="compose-button model-button" title={t('选择推理强度（Ctrl+Shift+M）', "Choose reasoning level (Ctrl+Shift+M)")}
             disabled={!!run} aria-expanded={menu === 'reasoning' || menu === 'models'}
             onClick={() => {
               if (menu === 'models') setMenu(null);
               else toggle(model ? 'reasoning' : 'models');
             }}>
-            <span className="model-name">{model?.model || '选择模型'}</span>
-            {!!levels.length && <span className="effort-label">{effortLabels[levels[tick]]}</span>}<ChevronDown size={14}/>
+            <span className="model-name">{model?.model || t('选择模型', "Choose model")}</span>
+            {!!levels.length && <span className="effort-label">{effortLabel(t, levels[tick])}</span>}<ChevronDown size={14}/>
           </button>
-          {menu === 'reasoning' && <div className="popover reasoning-menu right-menu" aria-label="选择推理强度">
-            {!!levels.length && <div className="reasoning-head"><strong>{effortLabels[levels[tick]]}</strong></div>}
+          {menu === 'reasoning' && <div className="popover reasoning-menu right-menu" aria-label={t('选择推理强度', "Choose reasoning level")}>
+            {!!levels.length && <div className="reasoning-head"><strong>{effortLabel(t, levels[tick])}</strong></div>}
             <button type="button" className="model-picker-link" onClick={() => setMenu('models')}>
-              {model?.model || '选择模型'}<ChevronRight size={15}/>
+              {model?.model || t('选择模型', "Choose model")}<ChevronRight size={15}/>
             </button>
             {levels.length > 1 ? <div className="reasoning-slider">
               <input type="range" min="0" max={levels.length - 1} step="1" value={tick}
-                aria-label="推理强度" aria-valuetext={effortLabels[levels[tick]]}
+                aria-label={t('推理强度', "Reasoning level")} aria-valuetext={effortLabel(t, levels[tick])}
                 style={{ '--progress': (tick * 100 / (levels.length - 1)) + '%' }}
                 onChange={event => setEffort(levels[Number(event.target.value)])}/>
-              <div className="slider-labels"><span>{effortLabels[levels[0]]}</span><span>{effortLabels[levels.at(-1)]}</span></div>
-            </div> : !levels.length && <p className="menu-empty">此模型配置未启用推理档位。</p>}
+              <div className="slider-labels"><span>{effortLabel(t, levels[0])}</span><span>{effortLabel(t, levels.at(-1))}</span></div>
+            </div> : !levels.length && <p className="menu-empty">{t('此模型配置未启用推理档位。', "Reasoning levels are disabled for this model.")}</p>}
           </div>}
-          {menu === 'models' && <div className="popover model-menu right-menu" aria-label="选择模型">
-            <div className="menu-label">选择模型</div>
+          {menu === 'models' && <div className="popover model-menu right-menu" aria-label={t('选择模型', "Choose model")}>
+            <div className="menu-label">{t('选择模型', "Choose model")}</div>
             {!!models.length && <button type="button" className="menu-row" aria-pressed={!modelId}
               onClick={() => { selectModel(''); setMenu('reasoning'); }}>
-              <span className="menu-copy">默认<small>{models.find(value => value.id === defaultModelId)?.model}</small></span>
+              <span className="menu-copy">{t('默认', "Default")}<small>{models.find(value => value.id === defaultModelId)?.model}</small></span>
               {!modelId && <Check size={17}/>}
             </button>}
             {models.map(value => <button type="button" className="menu-row" key={value.id} aria-pressed={modelId === value.id}
               onClick={() => { selectModel(value.id); setMenu('reasoning'); }}>
-              <span className="menu-copy">{value.model}<small>{value.provider === 'deepseek' ? 'DeepSeek 官方' : value.baseUrl}</small></span>
+              <span className="menu-copy">{value.model}<small>{value.provider === 'deepseek' ? t('DeepSeek 官方', "DeepSeek official") : value.baseUrl}</small></span>
               {modelId === value.id && <Check size={17}/>}
             </button>)}
-            <button type="button" className="menu-row" onClick={() => { setMenu(null); settings(); }}><Plus size={17}/>管理模型</button>
+            <button type="button" className="menu-row" onClick={() => { setMenu(null); settings(); }}><Plus size={17}/>{t('管理模型', "Manage models")}</button>
           </div>}
         </div>
         {run ? <>
           {canSteer && draft.trim() && <>
             {queueTask && <button type="button" className="compose-button icon-button queue-task-button"
-              title="排队作为后续任务" aria-label="排队作为后续任务" onClick={queueTask}><ListPlus size={18}/></button>}
-            <button type="submit" className="send" aria-label="补充当前任务"><ArrowUp size={20}/></button>
+              title={t('排队作为后续任务', "Queue follow-up")} aria-label={t('排队作为后续任务', "Queue follow-up")} onClick={queueTask}><ListPlus size={18}/></button>}
+            <button type="submit" className="send" aria-label={t('补充当前任务', "Steer current task")}><ArrowUp size={20}/></button>
           </>}
-          <button type="button" className="send" aria-label="停止" onClick={stop}><Square size={14}/></button>
+          <button type="button" className="send" aria-label={t('停止', "Stop")} onClick={stop}><Square size={14}/></button>
         </>
-          : <button type="submit" className="send" aria-label="发送"
+          : <button type="submit" className="send" aria-label={t('发送', "Send")}
             disabled={!project || (!draft.trim() && !parts.length) || loading || sendBlocked}>
             <ArrowUp size={20}/>
           </button>}
       </div>
     </div>
   </form>
-  {confirmFullAccess && <FullAccessDialog finish={finishFullAccess}/>}
+  {confirmFullAccess && <FullAccessDialog t={t} finish={finishFullAccess}/>}
   </>;
 }
 
-function FullAccessDialog({ finish }) {
+function FullAccessDialog({ finish, t }) {
   const panel = useRef(null);
   useEffect(() => { panel.current.showModal(); }, []);
 
@@ -401,12 +444,12 @@ function FullAccessDialog({ finish }) {
   return <dialog ref={panel} className="dialog full-access-dialog"
     aria-labelledby="full-access-title" aria-describedby="full-access-risk"
     onCancel={event => { event.preventDefault(); close(false); }}>
-    <h2 id="full-access-title"><TriangleAlert size={22}/>要开启完全访问权限吗？</h2>
-    <p>开启后，JHarness 可在当前项目中自动修改文件、运行命令、发起网络请求与调用已启用插件，无需逐次批准（遇到浏览器人工接管等场景仍会暂停等你处理）。</p>
-    <p id="full-access-risk">误操作或项目内容中的恶意指令可能导致文件被意外修改、命令被自动执行。你可以随时从输入栏切回其他审批模式。</p>
+    <h2 id="full-access-title"><TriangleAlert size={22}/>{t('要开启完全访问权限吗？', "Enable full access?")}</h2>
+    <p>{t('开启后，JHarness 可在当前项目中自动修改文件、运行命令、发起网络请求与调用已启用插件，无需逐次批准（遇到浏览器人工接管等场景仍会暂停等你处理）。', "JHarness can edit files, run commands, make network requests, and invoke enabled plugins without asking each time. It still pauses when your input is required, such as for browser takeover.")}</p>
+    <p id="full-access-risk">{t('误操作或项目内容中的恶意指令可能导致文件被意外修改、命令被自动执行。你可以随时从输入栏切回其他审批模式。', "Mistakes or malicious project instructions can cause unintended file changes or command execution. Switch approval modes at any time in the composer.")}</p>
     <div className="dialog-actions">
-      <button type="button" className="secondary" autoFocus onClick={() => close(false)}>取消</button>
-      <button type="button" className="confirm-full-access" onClick={() => close(true)}><TriangleAlert size={16}/>确认开启</button>
+      <button type="button" className="secondary" autoFocus onClick={() => close(false)}>{t('取消', "Cancel")}</button>
+      <button type="button" className="confirm-full-access" onClick={() => close(true)}><TriangleAlert size={16}/>{t('确认开启', "Enable full access")}</button>
     </div>
   </dialog>;
 }

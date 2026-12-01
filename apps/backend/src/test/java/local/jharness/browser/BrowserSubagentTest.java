@@ -117,10 +117,25 @@ class BrowserSubagentTest {
                 .map(System::getenv).filter(Objects::nonNull).anyMatch(root ->
                         Files.isRegularFile(Path.of(root,"Microsoft/Edge/Application/msedge.exe")) ||
                         Files.isRegularFile(Path.of(root,"Google/Chrome/Application/chrome.exe"))), "Requires Edge or Chrome");
+        Path graceful = workspace.resolve("profile");
+        try (var launcher = new SystemChromiumLauncher();
+                var client = new CdpClient(launcher.launch(graceful))) {
+            assertTrue(client.connected());
+            launcher.close(client);
+        }
+        deleteTree(graceful);
+        Path preClosed = workspace.resolve("profile-preclosed");
         try (var launcher = new SystemChromiumLauncher()) {
-            try (var client = new CdpClient(launcher.launch(workspace.resolve("profile")))) {
+            try (var client = new CdpClient(launcher.launch(preClosed))) {
                 client.send("Browser.close", Map.of(), java.time.Duration.ofSeconds(3));
             }
+        }
+        deleteTree(preClosed);
+    }
+
+    private static void deleteTree(Path root) throws Exception {
+        try (var paths = Files.walk(root)) {
+            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
         }
     }
 

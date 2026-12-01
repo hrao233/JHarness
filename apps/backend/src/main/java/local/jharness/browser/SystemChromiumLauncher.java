@@ -7,10 +7,11 @@ import java.nio.channels.*;
 import java.nio.file.*;
 import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
 
 final class SystemChromiumLauncher implements AutoCloseable {
+    private final Set<ProcessHandle> tracked = new LinkedHashSet<>();
     private Process process;
+    private Path profile;
     private FileChannel lockChannel;
     private FileLock lock;
 
@@ -20,26 +21,37 @@ final class SystemChromiumLauncher implements AutoCloseable {
         String port = System.getenv("JHARNESS_BROWSER_PORT");
         if (port != null && !port.isBlank()) return page(Integer.parseInt(port));
         Path executable = executable();
+        this.profile = profile;
         Files.createDirectories(profile);
-        lockChannel = FileChannel.open(profile.resolve(".jharness.lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-        lock = lockChannel.tryLock();
-        if (lock == null) throw new IOException("其他后端正在使用此项目的浏览器");
-        Path marker = profile.resolve("DevToolsActivePort");
-        Files.deleteIfExists(marker);
-        process = new ProcessBuilder(executable.toString(), "--user-data-dir=" + profile,
-                "--headless=new", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
-                "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-extensions",
-                "--disable-background-networking", "about:blank")
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start();
-        long deadline = System.nanoTime() + Duration.ofSeconds(12).toNanos();
-        while (process.isAlive() && System.nanoTime() < deadline) {
-            if (Files.exists(marker)) {
-                try { return page(Integer.parseInt(Files.readAllLines(marker).get(0))); }
-                catch (IOException | IndexOutOfBoundsException | NumberFormatException ignored) {}
+        try {
+            lockChannel = FileChannel.open(profile.resolve(".jharness.lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            lock = lockChannel.tryLock();
+            if (lock == null) throw new IOException("其他后端正在使用此项目的浏览器");
+            Path marker = profile.resolve("DevToolsActivePort");
+            Files.deleteIfExists(marker);
+            process = new ProcessBuilder(executable.toString(), "--user-data-dir=" + profile,
+                    "--headless=new", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
+                    "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-extensions",
+                    "--disable-background-networking", "about:blank")
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            snapshotDescendants();
+            long deadline = System.nanoTime() + Duration.ofSeconds(12).toNanos();
+            while (process.isAlive() && System.nanoTime() < deadline) {
+                snapshotDescendants();
+                if (Files.exists(marker)) {
+                    try {
+                        URI endpoint = page(Integer.parseInt(Files.readAllLines(marker).get(0)));
+                        snapshotDescendants();
+                        return endpoint;
+                    } catch (IOException | IndexOutOfBoundsException | NumberFormatException ignored) {}
+                }
+                Thread.sleep(80);
             }
-            Thread.sleep(80);
+            throw new IOException("本机 Chromium 未提供可用的页面连接");
+        } catch (Exception error) {
+            close();
+            throw error;
         }
-        throw new IOException("本机 Chromium 未提供可用的页面连接");
     }
 
     private static Path executable() throws IOException {
@@ -68,35 +80,79 @@ final class SystemChromiumLauncher implements AutoCloseable {
             if ("page".equals(target.path("type").asText())) return localSocket(target.path("webSocketDebuggerUrl").asText());
         throw new IOException("未找到 Chromium 页面");
     }
+    private void snapshotDescendants() {
+        if (process != null) process.descendants().forEach(tracked::add);
+        for (ProcessHandle child : List.copyOf(tracked)) child.descendants().forEach(tracked::add);
+    }
+
     void close(CdpClient client) {
-        if (process != null) {
-            var tracked = new LinkedHashSet<ProcessHandle>();
-            process.descendants().forEach(tracked::add);
-            if (client != null && client.connected() && process.isAlive()) {
-                try { client.send("Browser.close", Map.of(), Duration.ofSeconds(3)); }
-                catch (RuntimeException ignored) { /* The browser can disconnect before replying. */ }
-                try { process.waitFor(5, TimeUnit.SECONDS); }
-                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-            }
-            tracked.forEach(ProcessHandle::destroyForcibly);
-            process.destroyForcibly();
-            long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
-            boolean interrupted = false;
-            try {
-                while (System.nanoTime() < deadline) {
-                    process.descendants().forEach(child -> {
-                        if (tracked.add(child)) child.destroyForcibly();
-                    });
-                    if (!process.isAlive() && tracked.stream().noneMatch(ProcessHandle::isAlive)) break;
-                    try { Thread.sleep(50); }
-                    catch (InterruptedException e) { interrupted = true; break; }
+        boolean interrupted = false;
+        Path closingProfile = profile;
+        try {
+            if (process != null) {
+                snapshotDescendants();
+                if (client != null && client.connected() && process.isAlive()) {
+                    try { client.send("Browser.close", Map.of(), Duration.ofSeconds(3)); }
+                    catch (RuntimeException ignored) { /* The browser can disconnect before replying. */ }
+                    interrupted |= awaitExit(Duration.ofSeconds(5), false);
                 }
-            } finally {
-                if (interrupted) Thread.currentThread().interrupt();
+                snapshotDescendants();
+                tracked.forEach(ProcessHandle::destroyForcibly);
+                process.destroyForcibly();
+                interrupted |= awaitExit(Duration.ofSeconds(5), true);
+                process = null;
+                tracked.clear();
             }
+        } finally {
+            profile = null;
+            try { if (lock != null) lock.release(); } catch (IOException ignored) {}
+            try { if (lockChannel != null) lockChannel.close(); } catch (IOException ignored) {}
+            lock = null;
+            lockChannel = null;
+            if (closingProfile != null) interrupted |= awaitProfileUnlocked(closingProfile);
+            if (interrupted) Thread.currentThread().interrupt();
         }
-        try { if (lock != null) lock.release(); } catch (IOException ignored) {}
-        try { if (lockChannel != null) lockChannel.close(); } catch (IOException ignored) {}
+    }
+
+    private boolean awaitExit(Duration timeout, boolean destroyNewChildren) {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            int before = tracked.size();
+            snapshotDescendants();
+            if (destroyNewChildren && tracked.size() > before) tracked.forEach(ProcessHandle::destroyForcibly);
+            if (!process.isAlive() && tracked.stream().noneMatch(ProcessHandle::isAlive)) return false;
+            try { Thread.sleep(25); }
+            catch (InterruptedException e) { return true; }
+        }
+        return false;
+    }
+
+    private static boolean awaitProfileUnlocked(Path dir) {
+        if (!Files.isDirectory(dir)) return false;
+        long deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
+        while (System.nanoTime() < deadline) {
+            if (!hasSharingViolation(dir)) return false;
+            try { Thread.sleep(40); }
+            catch (InterruptedException e) { return true; }
+        }
+        return false;
+    }
+
+    private static boolean hasSharingViolation(Path dir) {
+        try (var paths = Files.walk(dir)) {
+            for (Path path : (Iterable<Path>) paths::iterator) {
+                if (!Files.isRegularFile(path)) continue;
+                try (var ignored = FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                } catch (NoSuchFileException | AccessDeniedException ignored) {
+                } catch (FileSystemException locked) {
+                    return true;
+                }
+            }
+        } catch (NoSuchFileException ignored) {
+        } catch (IOException ignored) {
+            return true;
+        }
+        return false;
     }
 
     @Override public void close() { close(null); }

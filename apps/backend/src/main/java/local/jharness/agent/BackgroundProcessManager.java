@@ -9,14 +9,18 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.function.Consumer;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 /**
  * Manages controlled, user-approved background processes (such as local dev servers) per project.
@@ -277,11 +281,6 @@ public final class BackgroundProcessManager implements AutoCloseable {
         ScheduledFuture<?> ttl = managed.ttlTask;
         if (ttl != null) ttl.cancel(false);
         destroyTree(managed.process);
-        try {
-            managed.process.waitFor(2, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
         if (managed.endedAt == null && !managed.process.isAlive()) {
             managed.endedAt = System.currentTimeMillis();
         }
@@ -390,11 +389,24 @@ public final class BackgroundProcessManager implements AutoCloseable {
 
     private static void destroyTree(Process process) {
         var descendants = process.descendants().toList();
+        var exits = new ArrayList<CompletableFuture<?>>();
+        exits.add(process.onExit());
         process.destroyForcibly();
+        var children = new LinkedHashSet<>(descendants);
         for (var child : descendants) {
-            var lateChildren = child.descendants().toList();
+            children.addAll(child.descendants().toList());
+        }
+        for (var child : children) {
+            exits.add(child.onExit());
             child.destroyForcibly();
-            lateChildren.forEach(ProcessHandle::destroyForcibly);
+        }
+        try {
+            // Forced termination can return while Windows is still holding the working directory.
+            CompletableFuture.allOf(exits.toArray(CompletableFuture<?>[]::new)).get(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | TimeoutException ignored) {
+            // Shutdown is best effort if Windows cannot confirm exit within the wait budget.
         }
     }
 

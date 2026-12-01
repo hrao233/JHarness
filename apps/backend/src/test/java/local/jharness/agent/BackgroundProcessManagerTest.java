@@ -8,10 +8,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
-import java.net.ServerSocket;
 import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -144,20 +146,32 @@ class BackgroundProcessManagerTest {
     @Test
     void detectsIpv6OnlyListenerAndUsesItsUrl() throws Exception {
         int port;
+        ProcessHandle shell;
+        List<ProcessHandle> children;
+        Path projectDir = Files.createDirectory(tempDir.resolve("ipv6-project"));
         try (var manager = new BackgroundProcessManager()) {
             try (var socket = new ServerSocket(0, 8, InetAddress.getByName("::1"))) {
                 port = socket.getLocalPort();
                 assertTrue(BackgroundProcessManager.isLocalPortListening(port));
-                assertThrows(IllegalStateException.class, () -> manager.start("p", tempDir, "exit", "", port, 1));
+                assertThrows(IllegalStateException.class, () -> manager.start("p", projectDir, "exit", "", port, 1));
             }
-            var tools = new BackgroundProcessTools(manager, "p", tempDir,
+            var tools = new BackgroundProcessTools(manager, "p", projectDir,
                     (op, path, before, after, denied, action) -> action.get(), null);
             var result = tools.startBackgroundCommand(
-                    "$s = [Net.Sockets.TcpListener]::new([Net.IPAddress]::IPv6Loopback," + port
+                    "Start-Process powershell.exe -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep 60' -NoNewWindow; "
+                            + "$s = [Net.Sockets.TcpListener]::new([Net.IPAddress]::IPv6Loopback," + port
                             + "); $s.Start(); Start-Sleep 60", "IPv6", port, 12);
             assertEquals("SUCCESS", result.getState().name(), textOf(result));
             assertTrue(textOf(result).contains("http://[::1]:" + port));
+            shell = ProcessHandle.of(manager.list("p").get(0).pid()).orElseThrow();
+            children = shell.descendants().toList();
+            assertFalse(children.isEmpty(), "Expected the IPv6 fixture to own a child process");
         }
+        assertFalse(shell.isAlive(),
+                "The IPv6 listener process must exit before manager.close() returns");
+        assertFalse(children.stream().anyMatch(ProcessHandle::isAlive),
+                "The IPv6 listener child processes must exit before manager.close() returns");
+        Files.delete(projectDir);
     }
 
     @Test

@@ -48,8 +48,8 @@ public final class BrowserHostRegistry implements AutoCloseable {
 
         @Override public synchronized void close() {
             if (active != null) active.cancel();
+            if (launcher != null) launcher.close(client);
             if (client != null) client.close();
-            if (launcher != null) launcher.close();
             client = null;
             launcher = null;
         }

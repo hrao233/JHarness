@@ -112,6 +112,21 @@ class BrowserSubagentTest {
     @Test
     @DisabledIfEnvironmentVariable(named="JHARNESS_BROWSER_WS_URL",matches=".+")
     @DisabledIfEnvironmentVariable(named="JHARNESS_BROWSER_PORT",matches=".+")
+    void chromiumAcceptsGracefulClose() throws Exception {
+        assumeTrue(List.of("ProgramFiles(x86)","ProgramFiles","LOCALAPPDATA").stream()
+                .map(System::getenv).filter(Objects::nonNull).anyMatch(root ->
+                        Files.isRegularFile(Path.of(root,"Microsoft/Edge/Application/msedge.exe")) ||
+                        Files.isRegularFile(Path.of(root,"Google/Chrome/Application/chrome.exe"))), "Requires Edge or Chrome");
+        try (var launcher = new SystemChromiumLauncher()) {
+            try (var client = new CdpClient(launcher.launch(workspace.resolve("profile")))) {
+                client.send("Browser.close", Map.of(), java.time.Duration.ofSeconds(3));
+            }
+        }
+    }
+
+    @Test
+    @DisabledIfEnvironmentVariable(named="JHARNESS_BROWSER_WS_URL",matches=".+")
+    @DisabledIfEnvironmentVariable(named="JHARNESS_BROWSER_PORT",matches=".+")
     void fillNotifiesReactStyleValueTrackerInChromium() throws Exception {
         assumeTrue(List.of("ProgramFiles(x86)","ProgramFiles","LOCALAPPDATA").stream()
                 .map(System::getenv).filter(Objects::nonNull).anyMatch(root ->

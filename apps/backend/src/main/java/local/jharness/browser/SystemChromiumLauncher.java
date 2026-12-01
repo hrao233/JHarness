@@ -7,6 +7,7 @@ import java.nio.channels.*;
 import java.nio.file.*;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 
 final class SystemChromiumLauncher implements AutoCloseable {
     private Process process;
@@ -67,10 +68,16 @@ final class SystemChromiumLauncher implements AutoCloseable {
             if ("page".equals(target.path("type").asText())) return localSocket(target.path("webSocketDebuggerUrl").asText());
         throw new IOException("未找到 Chromium 页面");
     }
-    @Override public void close() {
+    void close(CdpClient client) {
         if (process != null) {
             var tracked = new LinkedHashSet<ProcessHandle>();
             process.descendants().forEach(tracked::add);
+            if (client != null && client.connected() && process.isAlive()) {
+                try { client.send("Browser.close", Map.of(), Duration.ofSeconds(3)); }
+                catch (RuntimeException ignored) { /* The browser can disconnect before replying. */ }
+                try { process.waitFor(5, TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
             tracked.forEach(ProcessHandle::destroyForcibly);
             process.destroyForcibly();
             long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
@@ -91,4 +98,6 @@ final class SystemChromiumLauncher implements AutoCloseable {
         try { if (lock != null) lock.release(); } catch (IOException ignored) {}
         try { if (lockChannel != null) lockChannel.close(); } catch (IOException ignored) {}
     }
+
+    @Override public void close() { close(null); }
 }

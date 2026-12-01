@@ -69,9 +69,24 @@ final class SystemChromiumLauncher implements AutoCloseable {
     }
     @Override public void close() {
         if (process != null) {
-            var children = process.descendants().toList();
+            var tracked = new LinkedHashSet<ProcessHandle>();
+            process.descendants().forEach(tracked::add);
+            tracked.forEach(ProcessHandle::destroyForcibly);
             process.destroyForcibly();
-            children.forEach(ProcessHandle::destroyForcibly);
+            long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+            boolean interrupted = false;
+            try {
+                while (System.nanoTime() < deadline) {
+                    process.descendants().forEach(child -> {
+                        if (tracked.add(child)) child.destroyForcibly();
+                    });
+                    if (!process.isAlive() && tracked.stream().noneMatch(ProcessHandle::isAlive)) break;
+                    try { Thread.sleep(50); }
+                    catch (InterruptedException e) { interrupted = true; break; }
+                }
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
+            }
         }
         try { if (lock != null) lock.release(); } catch (IOException ignored) {}
         try { if (lockChannel != null) lockChannel.close(); } catch (IOException ignored) {}

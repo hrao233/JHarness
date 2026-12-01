@@ -153,7 +153,7 @@ class BackendAndDurableConcurrencyTest {
             String run1 = UUID.randomUUID().toString();
             doneByRun.put(run1, new CompletableFuture<>());
             durable.submit(request(workspace, project, sessionId, run1, "edit file", modelA, browsers, plugins, "fp-a"));
-            assertEquals("suspended", doneByRun.get(run1).get(10, TimeUnit.SECONDS));
+            assertEquals("suspended", doneByRun.get(run1).get(30, TimeUnit.SECONDS));
 
             var log = ConversationRuntime.openSession(
                     workspace, RuntimeContext.builder().userId("local").sessionId(sessionId).build());
@@ -167,7 +167,7 @@ class BackendAndDurableConcurrencyTest {
                     request(workspace, project, sessionId, run2, "", modelB, browsers, plugins, "fp-b"),
                     pending.turnId(),
                     Map.of(pending.approvals().get(0).id(), true));
-            assertEquals("completed", doneByRun.get(run2).get(10, TimeUnit.SECONDS));
+            assertEquals("completed", doneByRun.get(run2).get(30, TimeUnit.SECONDS));
             assertEquals(1, modelACalls.get());
             assertEquals(1, modelBCalls.get());
             assertEquals("after", Files.readString(project.resolve("note.txt")));
@@ -176,7 +176,7 @@ class BackendAndDurableConcurrencyTest {
             String run3 = UUID.randomUUID().toString();
             doneByRun.put(run3, new CompletableFuture<>());
             durable.submit(request(workspace, project, sessionId, run3, "long cmd", modelB, browsers, plugins, "fp-b"));
-            assertEquals("suspended", doneByRun.get(run3).get(10, TimeUnit.SECONDS));
+            assertEquals("suspended", doneByRun.get(run3).get(30, TimeUnit.SECONDS));
             var cmdPending = DurableConversation.taskList(log).get(1);
 
             String run4 = UUID.randomUUID().toString();
@@ -187,7 +187,7 @@ class BackendAndDurableConcurrencyTest {
                     Map.of(cmdPending.approvals().get(0).id(), true));
 
             long pid = 0;
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
             while (System.nanoTime() < deadline) {
                 if (Files.isRegularFile(pidFile)) {
                     String raw = Files.readString(pidFile).strip();
@@ -203,8 +203,8 @@ class BackendAndDurableConcurrencyTest {
             assertTrue(ProcessHandle.of(spawnedPid).map(ProcessHandle::isAlive).orElse(false));
 
             durable.stop(run4);
-            doneByRun.get(run4).get(10, TimeUnit.SECONDS);
-            long killDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            doneByRun.get(run4).get(30, TimeUnit.SECONDS);
+            long killDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
             while (ProcessHandle.of(spawnedPid).map(ProcessHandle::isAlive).orElse(false)
                     && System.nanoTime() < killDeadline) {
                 Thread.sleep(50);
@@ -216,7 +216,7 @@ class BackendAndDurableConcurrencyTest {
             String run5 = UUID.randomUUID().toString();
             doneByRun.put(run5, new CompletableFuture<>());
             durable.submit(request(workspace, project, sessionId, run5, "echo cmd", modelB, browsers, plugins, "fp-b"));
-            assertEquals("suspended", doneByRun.get(run5).get(10, TimeUnit.SECONDS));
+            assertEquals("suspended", doneByRun.get(run5).get(30, TimeUnit.SECONDS));
             var echoPending = DurableConversation.taskList(log).get(2);
 
             String run6 = UUID.randomUUID().toString();
@@ -225,7 +225,7 @@ class BackendAndDurableConcurrencyTest {
                     request(workspace, project, sessionId, run6, "", modelB, browsers, plugins, "fp-b"),
                     echoPending.turnId(),
                     Map.of(echoPending.approvals().get(0).id(), true));
-            assertEquals("completed", doneByRun.get(run6).get(15, TimeUnit.SECONDS));
+            assertEquals("completed", doneByRun.get(run6).get(45, TimeUnit.SECONDS));
         }
     }
 

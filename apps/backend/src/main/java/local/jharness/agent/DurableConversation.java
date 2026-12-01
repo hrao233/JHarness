@@ -19,12 +19,10 @@ import io.agentscope.core.session.SessionTurns;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
-import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.session.AgentSession;
 import io.agentscope.harness.agent.session.SessionAnswer;
-import io.agentscope.harness.agent.tools.ToolsConfig;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -384,7 +382,7 @@ public final class DurableConversation implements AutoCloseable {
         synchronized (runtimes) {
             String key = request.workspace().resolve(sessionId).toString();
             var runtime = runtimes.get(key);
-            if (runtime != null && !Objects.equals(runtime.fingerprint, request.configFingerprint())) {
+            if (runtime != null && !request.matchesConfiguration(runtime.fingerprint)) {
                 runtime.stale = true;
                 if (!leased(runtime)) {
                     runtimes.remove(key);
@@ -651,7 +649,7 @@ public final class DurableConversation implements AutoCloseable {
         private final String permission;
         private volatile io.agentscope.harness.agent.tool.AgentSpawnTool spawn;
         private final RuntimeContext requestContext;
-        private final io.agentscope.core.model.Model auxiliary;
+        private final Function<String, WriteReview> writeReviews;
         private volatile WriteReview review;
         private volatile ApprovedOperation liveApproval;
 
@@ -662,123 +660,31 @@ public final class DurableConversation implements AutoCloseable {
             sessionId = request.context().getSessionId();
             permission = request.permission();
             requestContext = request.context();
-            auxiliary = request.auxiliary();
+            writeReviews = request.writeReviews();
             checkpoints = new ProjectCheckpointStore(request.workspace(), request.project());
             reports = new TaskReportStore(request.workspace());
-            var toolkit = new Toolkit();
-            var projectTools = new ProjectTools(
-                    request.project(),
-                    request.workspace(),
-                    new ApprovedOperation() {
-                        @Override
-                        public ToolResultBlock run(
-                                String operation,
-                                String path,
-                                String before,
-                                String after,
-                                String denied,
-                                java.util.function.Supplier<ToolResultBlock> action) {
-                            return checkpoints.run(
-                                    sessionId,
-                                    currentRun.get() == null ? "durable" : currentRun.get(),
-                                    operation,
-                                    path,
-                                    action);
-                        }
-
-                        @Override
-                        public ToolResultBlock runBatch(
-                                String operation,
-                                String displayPath,
-                                String before,
-                                String after,
-                                String denied,
-                                List<ProjectCheckpointStore.Target> targets,
-                                java.util.function.Supplier<ToolResultBlock> action) {
-                            return checkpoints.runBatch(
-                                    sessionId,
-                                    currentRun.get() == null ? "durable" : currentRun.get(),
-                                    operation,
-                                    targets,
-                                    action);
-                        }
-                    });
-            for (var tool : request.pluginTools()) {
-                toolkit.registerTool(tool.isReadOnly() ? tool : new ConfirmedTool(tool, projectTools, pluginGate()));
-            }
-            browserApprovals.registerBrowser(toolkit,request,reports,currentRun::get, request::permission);
-            toolkit.registerTool(projectTools);
-            command = new ProjectCommand(
-                    request.project(),
-                    (operation, path, before, after, denied, action) -> action.get(),
-                    reports,
-                    currentRun::get);
-            toolkit.registerTool(command);
-            toolkit.registerTool(new AcceptanceCriteriaTool(reports, currentRun::get));
-            toolkit.registerTool(new ApprovedWeb((operation, path, before, after, denied, action) -> action.get()));
-            if (request.automations() != null) {
-                toolkit.registerTool(new AutomationTools(
-                        request.automations(),
-                        request.workspace().getFileName().toString(),
-                        (operation, path, before, after, denied, action) -> action.get(),
-                        (type, data) -> {
-                            String active = currentRun.get();
-                            if (active != null) listener.event(active, type, data);
-                        }));
-            }
-            if (request.backgroundProcesses() != null) {
-                toolkit.registerTool(new BackgroundProcessTools(
-                        request.backgroundProcesses(),
-                        request.workspace().getFileName().toString(),
-                        request.project(),
-                        (operation, path, before, after, denied, action) -> action.get(),
-                        (type, data) -> {
-                            String active = currentRun.get();
-                            if (active != null) listener.event(active, type, data);
-                        }));
-            }
-            if ("create".equals(permission)) {
-                toolkit.registerTool(new PluginInstaller(
-                        request.project(),
-                        request.pluginManager(),
-                        (operation, path, before, after, denied, action) -> action.get()));
-            }
-            ConversationRuntime.registerArtifactTool(
-                    toolkit, request, reports, currentRun::get);
-            var gate = confirmationGate(request);
+            // The session confirms side effects before invoking their tool bodies.
+            ApprovedOperation confirmed = (operation, path, before, after, denied, action) -> action.get();
+            var tools = new ConversationToolkit(request, browserApprovals, reports, checkpointGate(), confirmed,
+                    currentRun::get, request::permission, (tool, project) -> tool.isReadOnly()
+                            ? tool : new ConfirmedTool(tool, project, pluginGate()), listener);
+            command = tools.command;
+            var gate = confirmationGate();
             for (String name : CONFIRMED_TOOLS) {
-                var existing = toolkit.getTool(name);
+                var existing = tools.toolkit.getTool(name);
                 if (existing != null && !gate.autoApproved(name)) {
-                    toolkit.replaceAgentTool(new ConfirmedTool(existing, projectTools, gate));
+                    tools.toolkit.replaceAgentTool(new ConfirmedTool(existing, tools.projectTools, gate));
                 }
             }
-            var installer = toolkit.getTool("install_plugin");
+            var installer = tools.toolkit.getTool("install_plugin");
             if (installer != null) {
-                toolkit.replaceAgentTool(new ConfirmedTool(installer, projectTools, gate));
+                tools.toolkit.replaceAgentTool(new ConfirmedTool(installer, tools.projectTools, gate));
             }
-            events = new ConversationEvents(
-                    (runId, type, data) -> listener.event(runId, type, data),
-                    reports,
-                    currentRun::set);
-            memory = new local.jharness.memory.ProjectMemory(request.workspace());
-            var spawnRef = new java.util.concurrent.atomic.AtomicReference<
-                    io.agentscope.harness.agent.tool.AgentSpawnTool>();
-            var gates = new ProjectSubagents.Gates(
-                    request.project(),
-                    request.workspace(),
-                    request.model(),
-                    permission,
-                    subagentWriteGate(),
-                    subagentCommandGate(),
-                    reports,
-                    this::runId,
-                    request.backgroundProcesses(),
-                    request.workspace().getFileName().toString(),
-                    spawnRef::set);
-            agent = ConversationRuntime.builder(request, toolkit, memory, gates)
-                    .middleware(events)
-                    .build();
-            spawn = spawnRef.get();
+            var turn = tools.build(listener, currentRun::set, this::runId, subagentWriteGate(), subagentCommandGate());
+            agent = turn.agent();
+            memory = turn.memory();
+            events = turn.events();
+            spawn = turn.spawn();
             session = agent.session(ConversationRuntime.withSubagentDefaults(request.context()));
             if ("plan".equals(permission)) {
                 try {
@@ -788,6 +694,43 @@ public final class DurableConversation implements AutoCloseable {
                 }
             }
             subscription = session.events().subscribe(this::route);
+        }
+
+        private ApprovedOperation checkpointGate() {
+            return new ApprovedOperation() {
+            @Override
+            public ToolResultBlock run(
+                    String operation,
+                    String path,
+                    String before,
+                    String after,
+                    String denied,
+                    java.util.function.Supplier<ToolResultBlock> action) {
+                return checkpoints.run(
+                        sessionId,
+                        runId(),
+                        operation,
+                        path,
+                        action);
+            }
+
+            @Override
+            public ToolResultBlock runBatch(
+                    String operation,
+                    String displayPath,
+                    String before,
+                    String after,
+                    String denied,
+                    List<ProjectCheckpointStore.Target> targets,
+                    java.util.function.Supplier<ToolResultBlock> action) {
+                return checkpoints.runBatch(
+                        sessionId,
+                        runId(),
+                        operation,
+                        targets,
+                        action);
+            }
+        };
         }
 
         private String runId() {
@@ -893,7 +836,7 @@ public final class DurableConversation implements AutoCloseable {
             var existing = review;
             if (existing != null) return existing;
             synchronized (this) {
-                if (review == null) review = new WriteReview(auxiliary, taskSummary());
+                if (review == null) review = writeReviews.apply(taskSummary());
                 return review;
             }
         }
@@ -945,7 +888,7 @@ public final class DurableConversation implements AutoCloseable {
          * writes through automatic review, a {@code full} turn still auto-approves project writes
          * while keeping commands gated, and a {@code plan} turn can no longer mutate anything.
          */
-        private ConfirmationGate confirmationGate(ConversationRuntime.Request request) {
+        private ConfirmationGate confirmationGate() {
             return new ConfirmationGate() {
                 @Override
                 public boolean autoApproved(String name) {

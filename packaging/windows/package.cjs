@@ -46,7 +46,7 @@ const resources = path.join(output, 'resources');
 const app = path.join(resources, 'app');
 mkdirSync(path.join(app, 'desktop'), { recursive: true });
 mkdirSync(path.join(app, 'cli'), { recursive: true });
-for (const file of ['main.cjs', 'preload.cjs', 'browser-preload.cjs', 'backend-stderr.cjs', 'mcp-confirmation.cjs', 'context-parts.cjs',
+for (const file of ['main.cjs', 'packaged-smoke.cjs', 'ipc-conversation.cjs', 'ipc-browser.cjs', 'ipc-workspace.cjs', 'ipc-project.cjs', 'ipc-settings.cjs', 'backend-client.cjs', 'automation-scheduler.cjs', 'preload.cjs', 'browser-preload.cjs', 'backend-stderr.cjs', 'mcp-confirmation.cjs', 'context-parts.cjs',
   'worktree-manager.cjs', 'data-maintenance.cjs', 'automation-store.cjs', 'browser-pane.cjs', 'browser-shell.html']) {
   copyFileSync(path.join(desktop, file), path.join(app, 'desktop', file));
 }

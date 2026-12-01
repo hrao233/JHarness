@@ -172,7 +172,8 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
       'delete_file', 'move_file', 'apply_patch', 'plan_write', 'agent_spawn',
       'automation_list', 'automation_create', 'automation_update', 'automation_delete'].every(name =>
       firstChat.tools.some(tool => tool.function.name === name)), JSON.stringify(firstChat.tools.map(tool => tool.function.name)));
-    assert.deepEqual(await call('listProjectFiles', { projectPath }), ['Note.java', 'README.md']);
+    assert.deepEqual(await call('listProjectFiles', { projectPath }),
+      ['.agents/skills/fixture/SKILL.md', 'Note.java', 'README.md']);
     assert.deepEqual(await call('listMcpServers', {}), []);
     const exited = once(child, 'exit');
     child.stdin.end();

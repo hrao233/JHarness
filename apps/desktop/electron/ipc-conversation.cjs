@@ -1,0 +1,138 @@
+function registerConversationIpc({ handleMain, call, context, settings, conversationModel, activeRuns, changeSession, taskSessions, attachments, projectParts, label }) {
+  handleMain('jh:chat', async (_, projectId, sessionId, message, runId, options = {}) => {
+    const selected = context(projectId, sessionId);
+    const { model, effort, fast } = conversationModel(options);
+    const permission = ['ask', 'assist', 'plan', 'full', 'durable', 'create'].includes(options.permission) ? options.permission : 'assist';
+    if (typeof message !== 'string' || !message.trim() || message.length > 16000) {
+      throw new Error('请输入 16,000 字符以内的消息。');
+    }
+    activeRuns.add(runId);
+    try {
+      const requested = Array.isArray(options.parts) ? options.parts : [];
+      if (requested.length > 8) throw new Error('每条消息最多附加 8 项。');
+      const local = requested.some(part => part.source) ? await projectParts(selected.projectPath) : [];
+      const parts = requested.map(part => {
+        const attachment = attachments.get(part.id);
+        const item = attachment?.projectId === projectId ? attachment
+          : local.find(value => value.source === part.source && value.kind === part.kind);
+        if (!item) throw new Error('附件已失效，请重新添加。');
+        if (item.image && model.provider === 'deepseek' && model.model !== 'deepseek-flash') {
+          throw new Error('当前 DeepSeek 官方模型不接受图片。请选择 DeepSeek Flash。');
+        }
+        return { label: label(item), text: item.text, image: item.image, mime: item.mime, kind: item.kind };
+      });
+      const autoMemory = settings().projects.find(item => item.id === projectId).autoMemory === true;
+      await call('chat', { ...selected, ...model, message, runId, parts, permission, effort, autoMemory,
+        serviceTier: fast ? model.fastTier : '' });
+      const title = changeSession(projectId, sessionId, session => {
+        if (session.title === '新会话') session.title = message.trim().replace(/\s+/g, ' ').slice(0, 40);
+        Object.assign(session, { modelId: options.modelId || '', effort, fast, permission, updatedAt: Date.now() });
+        return session.title;
+      });
+      for (const part of requested) attachments.delete(part.id);
+      return title;
+    } catch (error) {
+      activeRuns.delete(runId);
+      throw error;
+    }
+  });
+  handleMain('jh:task', (_, projectId, sessionId) => call('task', context(projectId, sessionId)));
+  handleMain('jh:tasks', () => call('tasks', { sessions: taskSessions() }));
+  handleMain('jh:change-permission', async (_, projectId, sessionId, runId, permission) => {
+    const selected = context(projectId, sessionId);
+    const applied = await call('changePermission', { ...selected, runId, permission });
+    if (applied) changeSession(projectId, sessionId, session => { session.permission = permission; });
+    return applied;
+  });
+  handleMain('jh:steer', (_, runId, message) => {
+    if (typeof message !== 'string' || !message.trim() || message.length > 16000) {
+      throw new Error('补充指令需要在 16,000 字符以内。');
+    }
+    return call('steer', { runId, message });
+  });
+  handleMain('jh:queue-task', async (_, projectId, sessionId, message, runId, options = {}) => {
+    const selected = context(projectId, sessionId);
+    const { model, effort, fast } = conversationModel(options);
+    if (typeof message !== 'string' || !message.trim() || message.length > 16000) {
+      throw new Error('请输入 16,000 字符以内的消息。');
+    }
+    const autoMemory = settings().projects.find(item => item.id === projectId).autoMemory === true;
+    activeRuns.add(runId);
+    try {
+      await call('chat', { ...selected, ...model, message, runId, parts: [], permission: 'durable', effort,
+        autoMemory, serviceTier: fast ? model.fastTier : '' });
+      changeSession(projectId, sessionId, session => {
+        if (session.title === '新会话') session.title = message.trim().replace(/\s+/g, ' ').slice(0, 40);
+        Object.assign(session, { modelId: options.modelId || '', effort, fast, permission: 'durable', updatedAt: Date.now() });
+      });
+      return true;
+    } catch (error) {
+      activeRuns.delete(runId);
+      throw error;
+    }
+  });
+  handleMain('jh:resume-task', async (_, projectId, sessionId, turnId, runId, answers = {}, options = {}) => {
+    const selected = context(projectId, sessionId);
+    if (!answers || typeof answers !== 'object' || Array.isArray(answers)
+      || Object.values(answers).some(answer => typeof answer !== 'boolean')) {
+      throw new Error('审批选择无效。');
+    }
+    const { model, effort, fast } = conversationModel(options);
+    const autoMemory = settings().projects.find(item => item.id === projectId).autoMemory === true;
+    activeRuns.add(runId);
+    try {
+      const result = await call('resumeTask', { ...selected, ...model, permission: options.permission, turnId, runId, answers, effort, autoMemory,
+        serviceTier: fast ? model.fastTier : '' });
+      if (result && options.permission) changeSession(projectId, sessionId, session => { session.permission = options.permission; });
+      return result;
+    } catch (error) {
+      activeRuns.delete(runId);
+      throw error;
+    }
+  });
+  handleMain('jh:reconcile-task', async (_, projectId, sessionId, turnId, runId,
+    answers = {}, outcomes = {}, options = {}) => {
+    const selected = context(projectId, sessionId);
+    if (!answers || typeof answers !== 'object' || Array.isArray(answers)
+      || Object.values(answers).some(answer => typeof answer !== 'boolean')) {
+      throw new Error('审批选择无效。');
+    }
+    if (!outcomes || typeof outcomes !== 'object' || Array.isArray(outcomes)
+      || Object.values(outcomes).some(outcome => !['success', 'error'].includes(outcome))) {
+      throw new Error('请逐项确认工具操作的核对结果。');
+    }
+    const { model, effort, fast } = conversationModel(options);
+    const autoMemory = settings().projects.find(item => item.id === projectId).autoMemory === true;
+    activeRuns.add(runId);
+    try {
+      const result = await call('reconcileTask', { ...selected, ...model, permission: options.permission, turnId, runId, answers, outcomes,
+        effort, autoMemory, serviceTier: fast ? model.fastTier : '' });
+      if (result && options.permission) changeSession(projectId, sessionId, session => { session.permission = options.permission; });
+      return result;
+    } catch (error) {
+      activeRuns.delete(runId);
+      throw error;
+    }
+  });
+  handleMain('jh:cancel-task', (_, projectId, sessionId, turnId) =>
+    call('cancelTask', { ...context(projectId, sessionId), turnId }));
+  handleMain('jh:stop-subagent', (_, projectId, sessionId, runId, subagentId) => {
+    if (typeof subagentId !== 'string' || !subagentId.trim() || subagentId.length > 400) {
+      throw new Error('子代理标识无效。');
+    }
+    return call('stopSubagent', { ...context(projectId, sessionId), runId: runId || '', subagentId });
+  });
+  handleMain('jh:stop', (_, runId) => call('stop', { runId }));
+  handleMain('jh:approve', (_, runId, approvalId, allow) =>
+    call('approve', { runId, approvalId, allow: allow === true }));
+  handleMain('jh:list-interrupted-approvals', async (_, projectId) => {
+    if (!settings().projects.some(item => item.id === projectId)) throw new Error('找不到项目。');
+    const approvals = await call('approvals', { projectId });
+    return approvals.filter(item => item.status === 'INTERRUPTED');
+  });
+  handleMain('jh:dismiss-interrupted-approval', (_, projectId, approvalId) => {
+    if (!settings().projects.some(item => item.id === projectId)) throw new Error('找不到项目。');
+    return call('dismissApproval', { projectId, approvalId });
+  });
+}
+module.exports = { registerConversationIpc };

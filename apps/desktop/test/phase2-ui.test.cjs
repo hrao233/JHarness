@@ -38,7 +38,10 @@ test('Phase 2 UI renders PlanMode option, @file placeholder, new write approval 
       queueTask: () => {}
     }));
     assert.match(composerHtml, /规划模式/);
-    assert.match(composerHtml, /输入 @ 引用项目文件，Ctrl\+V 粘贴截图/);
+    const placeholder = composerHtml.match(/<textarea[^>]*\bplaceholder="([^"]*)"/)?.[1] ?? '';
+    assert.match(placeholder, /输入 @ 引用项目文件/);
+    assert.match(placeholder, /拖放文件/);
+    assert.match(placeholder, /Ctrl\+V 粘贴截图/);
 
     for (const [op, expectedTitle] of [
       ['delete_file', '删除文件'],

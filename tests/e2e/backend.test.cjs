@@ -28,6 +28,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     ['create_file', { path: 'Note.java', content: 'must not overwrite' }, '无法创建文件'],
     ['edit_file', { path: '../outside.txt', old_text: 'untouched', new_text: 'changed' }, '无法编辑此文件'],
     ['edit_file', { path: 'README.md', old_text: 'ORCHID-27', new_text: 'changed' }, '原文必须'],
+    ['run_command', { command: "Write-Output 'FULL-ACCESS-COMMAND-OK'" }, 'FULL-ACCESS-COMMAND-OK'],
   ];
   const requests = [];
   let backendLog = '';
@@ -111,9 +112,9 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
   }
   try {
     let call = launch();
-    async function waitEvent(runId, type) {
+    async function waitEvent(runId, type, matches = () => true) {
       for (let i = 0; i < 600; i++) {
-        const event = events.find(event => event.runId === runId && event.event === type);
+        const event = events.find(event => event.runId === runId && event.event === type && matches(event));
         if (event) return event;
         await new Promise(resolve => setTimeout(resolve, 100));
       }
@@ -137,6 +138,10 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     assert.deepEqual(events.filter(event => event.runId === full && event.event === 'tool-execution')
       .map(event => event.data.name), steps.map(step => step[0]));
     assert.equal(events.some(event => event.runId === full && event.event === 'approval'), false);
+    const fullReport = (await call('taskReport', context)).find(report => report.runId === full);
+    assert.equal(fullReport.commands.length, 1);
+    assert.equal(fullReport.commands[0].exitCode, 0);
+    assert.match(fullReport.commands[0].output, /^FULL-ACCESS-COMMAND-OK$/m);
     const firstChat = requests.find(request => request.body.tools?.length).body;
     assert.equal(firstChat.reasoning_effort, 'high');
     assert.equal(firstChat.service_tier, 'fast');
@@ -518,17 +523,12 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     ];
     const commandContext = { ...context, sessionId: randomUUID() };
     await call('chat', { ...commandContext, ...model, runId: terminal,
-      permission: 'full', message: '运行项目命令' });
+      permission: 'ask', message: '运行项目命令' });
     const denied = await waitEvent(terminal, 'approval');
     assert.equal(denied.data.operation, 'run_command');
     await call('approve', { runId: terminal, approvalId: denied.data.id, allow: false });
-    let commandApproval;
-    for (let i = 0; i < 600 && !commandApproval; i++) {
-      commandApproval = events.find(event => event.runId === terminal && event.event === 'approval'
-        && event.data.id !== denied.data.id);
-      if (!commandApproval) await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    assert.equal(commandApproval?.data.after, command);
+    const commandApproval = await waitEvent(terminal, 'approval', event => event.data.id !== denied.data.id);
+    assert.equal(commandApproval.data.after, command);
     assert.equal(path.normalize(commandApproval.data.path), await realpath(projectPath));
     await assert.rejects(readFile(path.join(projectPath, 'denied.txt')), { code: 'ENOENT' });
     await assert.rejects(readFile(path.join(projectPath, 'command.txt')), { code: 'ENOENT' });
@@ -573,10 +573,14 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
       ['edit_file', { path: 'replay.txt', old_text: 'v1', new_text: 'v2' }],
       ['acceptance_write', { criteria: ['脚本成功', '内容匹配'] }]
     ];
-    await call('chat', { ...replay, ...model, permission: 'full', message: '测试后修改文件' });
+    await call('chat', { ...replay, ...model, permission: 'ask', message: '测试后修改文件' });
     const replayApproval = await waitEvent(replayRun, 'approval');
+    assert.equal(replayApproval.data.operation, 'run_command');
     await assert.rejects(call('rerunCommand', { ...replay, commandId: randomUUID() }), /正在执行/);
     await call('approve', { runId: replayRun, approvalId: replayApproval.data.id, allow: true });
+    const replayEdit = await waitEvent(replayRun, 'approval', event => event.data.operation === 'edit_file');
+    assert.equal(replayEdit.data.path, 'replay.txt');
+    await call('approve', { runId: replayRun, approvalId: replayEdit.data.id, allow: true });
     await waitEvent(replayRun, 'done');
     let [replayReport] = await call('taskReport', replayContext);
     const oldId = replayReport.commands[0].id;
@@ -612,7 +616,8 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     [replayReport] = await call('rerunCommand', { ...replay, commandId: fresh.id });
     assert.deepEqual(replayReport.acceptance.criteria.map(c => [c.status, c.changedFiles]), [['PASSED', []], ['PASSED', []]]);
     assert.equal(requests.length, modelCount);
-    assert.equal(events.filter(e => e.runId === replayRun && e.event === 'approval').length, 1);
+    assert.deepEqual(events.filter(e => e.runId === replayRun && e.event === 'approval')
+      .map(e => e.data.operation), ['run_command', 'edit_file']);
 
     const memory = randomUUID();
     await writeFile(path.join(projectPath, 'MEMORY.md'), 'UNTRUSTED-PROJECT-MEMORY');
@@ -696,7 +701,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     const publicUrl = 'https://93.184.216.34/';
     steps = [['web_fetch', { url: publicUrl }]];
     await call('chat', { ...context, sessionId: randomUUID(), ...model, runId: web,
-      permission: 'full', message: '审批测试网页' });
+      permission: 'ask', message: '审批测试网页' });
     const approval = (await waitEvent(web, 'approval')).data;
     assert.equal(approval.operation, 'web_fetch');
     assert.equal(approval.after, publicUrl);

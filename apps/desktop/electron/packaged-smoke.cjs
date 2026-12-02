@@ -251,8 +251,10 @@ async function smokeConversationStage(stage, fixture) {
       && dialog.querySelector('h2').innerText === 'General'
       && document.querySelector('.composer textarea').placeholder.includes('drop files'), 'English did not apply');
     setValue(language, HTMLSelectElement.prototype, 'zh-CN', 'change');
-    await waitFor(() => !language.disabled && document.documentElement.lang === 'zh-CN', 'Chinese did not apply');
-    button(dialog, '模型').click();
+    const modelsNav = await waitFor(
+      () => document.documentElement.lang === 'zh-CN' && dialog.querySelector('h2')?.innerText === '通用' && button(dialog, '模型'),
+      'Chinese did not apply');
+    modelsNav.click();
     const provider = await waitFor(() => dialog.querySelector('select[name="provider"]'), 'Model provider selector missing');
     setValue(provider, HTMLSelectElement.prototype, 'compatible', 'change');
     const endpoint = await waitFor(

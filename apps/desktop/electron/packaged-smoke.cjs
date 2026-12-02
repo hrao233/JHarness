@@ -143,11 +143,21 @@ async function smokeTaskCenter() {
     () => pluginDialog.innerText.includes('尚未显式安装外部工具插件')
       && pluginDialog.innerText.includes('内置 · 文档工具'),
     'External plugin empty state or built-in skills did not load');
+  const importMenuButton = [...pluginDialog.querySelectorAll('button')]
+    .find(button => button.textContent.trim().startsWith('导入技能'));
+  if (!importMenuButton) throw new Error('Import skill menu button missing');
+  importMenuButton.click();
+  const importMenu = await waitFor(
+    () => pluginDialog.querySelector('.settings-dropdown-menu'), 'Import skill menu did not open');
+  const pluginsText = pluginDialog.innerText;
+  const importMenuText = importMenu.innerText;
+  importMenuButton.click();
   return {
     title: document.title,
     text: document.body.innerText,
     taskCenter: dialog.innerText,
-    plugins: pluginDialog.innerText,
+    plugins: pluginsText,
+    importMenu: importMenuText,
     header: document.querySelector('.crumb > span')?.innerText || '',
     projects: Array.from(document.querySelectorAll('.project')).map(row => {
       const name = row.querySelector('.project-name');

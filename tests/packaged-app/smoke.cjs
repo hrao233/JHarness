@@ -57,8 +57,9 @@ async function main() {
     assert.match(smoke.taskCenter, /任务中心/);
     assert.match(smoke.taskCenter, /没有运行中或等待处理的任务/);
     assert.match(smoke.plugins, /尚未显式安装外部工具插件/);
-    assert.match(smoke.plugins, /导入技能 \(ZIP\)/);
-    assert.match(smoke.plugins, /导入技能 \(文件夹\)/);
+    assert.match(smoke.plugins, /导入技能/);
+    assert.match(smoke.importMenu, /从 ZIP 压缩包导入/);
+    assert.match(smoke.importMenu, /从技能文件夹导入/);
     for (const expectedSkill of ['内置 · 基础工作流', '内置 · 文档工具',
       'frontend-design', 'skill-creator', 'systematic-debugging', 'webapp-testing',
       'pdf', 'docx', 'pptx', 'xlsx']) {

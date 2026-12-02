@@ -238,17 +238,21 @@ async function smokeConversationStage(stage, fixture) {
     const dialog = await waitFor(
       () => document.querySelector('dialog[open]'), 'Model settings dialog did not open');
     const lightBackground = getComputedStyle(document.querySelector('.app')).backgroundColor;
-    const [theme, language] = dialog.querySelectorAll('select');
-    setValue(theme, HTMLSelectElement.prototype, 'dark', 'change');
-    await waitFor(() => theme.value === 'dark' && !theme.disabled && document.documentElement.dataset.theme === 'dark'
+    const darkThemeButton = await waitFor(
+      () => button(dialog, '深色'), 'Dark theme option missing');
+    darkThemeButton.click();
+    await waitFor(() => document.documentElement.dataset.theme === 'dark'
       && getComputedStyle(document.querySelector('.app')).backgroundColor !== lightBackground, 'Dark theme did not apply');
+    const language = await waitFor(
+      () => dialog.querySelector('select[aria-label="界面语言"], select[aria-label="Interface language"]'),
+      'Language selector missing');
     setValue(language, HTMLSelectElement.prototype, 'en', 'change');
     await waitFor(() => !language.disabled && document.documentElement.lang === 'en'
-      && dialog.querySelector('h2').innerText === 'Settings'
+      && dialog.querySelector('h2').innerText === 'General'
       && document.querySelector('.composer textarea').placeholder.includes('drop files'), 'English did not apply');
     setValue(language, HTMLSelectElement.prototype, 'zh-CN', 'change');
     await waitFor(() => !language.disabled && document.documentElement.lang === 'zh-CN', 'Chinese did not apply');
-    button(dialog, '模型与子代理').click();
+    button(dialog, '模型').click();
     const provider = await waitFor(() => dialog.querySelector('select[name="provider"]'), 'Model provider selector missing');
     setValue(provider, HTMLSelectElement.prototype, 'compatible', 'change');
     const endpoint = await waitFor(
@@ -260,7 +264,10 @@ async function smokeConversationStage(stage, fixture) {
     await waitFor(() => dialog.querySelector('.success-text')?.innerText.includes(fixture.model),
       'Connection test did not receive the mock model reply');
     button(dialog, '保存').click();
-    await waitFor(() => !dialog.isConnected, 'Model settings did not save');
+    await waitFor(() => dialog.querySelector('.model-row')?.innerText.includes(fixture.model),
+      'Model settings did not save');
+    dialog.querySelector('.settings-close').click();
+    await waitFor(() => !dialog.isConnected, 'Settings dialog did not close');
 
     const fixtureEntry = await waitFor(fixtureProject, 'Fixture project is missing from the desktop state');
     const project = await waitFor(

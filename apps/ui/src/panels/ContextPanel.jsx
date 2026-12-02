@@ -1,5 +1,6 @@
 import React from 'react';
 import { Download, RefreshCw } from 'lucide-react';
+import { cacheHitRate } from '../TokenUsage.jsx';
 
 export default function ContextPanel({ panel, close, projects, openChat, busy, session, error, setRevision, context, exportState, exportContext }) {
   return <>
@@ -29,7 +30,7 @@ export default function ContextPanel({ panel, close, projects, openChat, busy, s
           <span>模型调用 <b>{context.tokenUsage.modelCalls}</b> 次</span>
           <span>输入 <b>{context.tokenUsage.inputTokens.toLocaleString()}</b></span>
           <span>输出 <b>{context.tokenUsage.outputTokens.toLocaleString()}</b></span>
-          <span>缓存命中 <b>{context.tokenUsage.cachedTokens.toLocaleString()}</b></span>
+          <span>缓存命中 <b>{context.tokenUsage.cachedTokens.toLocaleString()}</b>（{cacheHitRate(context.tokenUsage)}）</span>
           {context.tokenUsage.reasoningTokens > 0 && <span>推理 <b>{context.tokenUsage.reasoningTokens.toLocaleString()}</b></span>}
         </div>}
         {context.branch && <div className="context-note">

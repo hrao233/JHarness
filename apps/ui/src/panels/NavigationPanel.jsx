@@ -28,12 +28,13 @@ const formatBytes = value => {
 };
 
 export function NavigationPanel({ panel, close, projects, project, bookmarks, openChat, removeBookmark, modelId, openLink,
-    copy, addPart, busy, api, errorText, session, onWorktreesChanged, openWorktree, docked, settingsOpen, switchTool, reports, reportError, refreshReports, rerunning, rerunCommand }) {
+    copy, addPart, busy, api, errorText, session, onWorktreesChanged, openWorktree, docked, settingsOpen, switchTool, reports, reportError, refreshReports, rerunning, rerunCommand, onPartsChanged }) {
   const dialog = useRef(null);
   const [query, setQuery] = useState('');
   const [result, setResult] = useState(null);
   const [search, setSearch] = useState(null);
   const [error, setError] = useState('');
+  const [skillNotice, setSkillNotice] = useState('');
   const [revision, setRevision] = useState(0);
   const [diff, setDiff] = useState('unstaged');
   const [tasks, setTasks] = useState(null);
@@ -245,6 +246,26 @@ export function NavigationPanel({ panel, close, projects, project, bookmarks, op
         : { busy: '', message: '已取消导出。' });
     } catch (failure) {
       setExportState({ busy: '', error: errorText(failure) });
+    }
+  }
+
+  async function importSkill(mode) {
+    setPluginBusy('import-skill');
+    setError('');
+    setSkillNotice('');
+    try {
+      const imported = await api.importSkill(mode);
+      if (imported?.skills?.length) {
+        const names = imported.skills.map(item => item.name).join('、');
+        const overrides = imported.skills.some(item => item.overridesBuiltin);
+        setSkillNotice(`已导入技能：${names}（可在对话中输入 /${imported.skills[0].name} 使用${overrides ? '；同名项已优先覆盖内置版本' : ''}）`);
+        setRevision(value => value + 1);
+        onPartsChanged?.();
+      }
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setPluginBusy('');
     }
   }
 
@@ -659,7 +680,7 @@ export function NavigationPanel({ panel, close, projects, project, bookmarks, op
     {panel === 'worktrees' && <WorktreesPanel panel={panel} close={close} projects={projects} project={project} copy={copy} busy={busy} openWorktree={openWorktree} setRevision={setRevision} worktreeStatus={worktreeStatus} worktreeBusy={worktreeBusy} worktreeName={worktreeName} setWorktreeName={setWorktreeName} worktreeReview={worktreeReview} worktreeIntegration={worktreeIntegration} createWorktree={createWorktree} removeWorktree={removeWorktree} reviewWorktree={reviewWorktree} integrateWorktree={integrateWorktree}/>}
     {panel === 'maintenance' && <MaintenancePanel panel={panel} projects={projects} api={api} formatBytes={formatBytes} result={result} error={error} setRevision={setRevision} context={context} maintenanceStatus={maintenanceStatus} backupPreview={backupPreview} setBackupPreview={setBackupPreview} backupCreated={backupCreated} maintenanceBusy={maintenanceBusy} createBackup={createBackup} inspectBackup={inspectBackup} restoreBackup={restoreBackup}/>}
     {panel === 'checkpoints' && <CheckpointsPanel panel={panel} project={project} copy={copy} busy={busy} session={session} error={error} setRevision={setRevision} diff={diff} checkpoints={checkpoints} checkpointDetail={checkpointDetail} checkpointBusy={checkpointBusy} openCheckpoint={openCheckpoint} restoreCheckpoint={restoreCheckpoint}/>}
-    {panel === 'plugins' && <PluginsPanel panel={panel} close={close} project={project} copy={copy} addPart={addPart} busy={busy} result={result} error={error} setGlobalPlugins={setGlobalPlugins} pluginProject={pluginProject} externalPlugins={externalPlugins} mcpServers={mcpServers} pluginBusy={pluginBusy} mcpForm={mcpForm} setMcpForm={setMcpForm} installExternalPlugin={installExternalPlugin} upgradeExternalPlugin={upgradeExternalPlugin} toggleExternalPlugin={toggleExternalPlugin} uninstallExternalPlugin={uninstallExternalPlugin} saveMcpServer={saveMcpServer} mcpAction={mcpAction}/>}
+    {panel === 'plugins' && <PluginsPanel panel={panel} close={close} project={project} copy={copy} addPart={addPart} busy={busy} result={result} error={error} setGlobalPlugins={setGlobalPlugins} pluginProject={pluginProject} externalPlugins={externalPlugins} mcpServers={mcpServers} pluginBusy={pluginBusy} skillNotice={skillNotice} importSkill={importSkill} mcpForm={mcpForm} setMcpForm={setMcpForm} installExternalPlugin={installExternalPlugin} upgradeExternalPlugin={upgradeExternalPlugin} toggleExternalPlugin={toggleExternalPlugin} uninstallExternalPlugin={uninstallExternalPlugin} saveMcpServer={saveMcpServer} mcpAction={mcpAction}/>}
     {panel === 'review' && <ReviewPanel panel={panel} project={project} modelId={modelId} copy={copy} api={api} errorText={errorText} result={result} error={error} revision={revision} setRevision={setRevision} diff={diff} setDiff={setDiff}/>}
     </React.Suspense>
   </dialog>;

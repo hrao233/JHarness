@@ -11,11 +11,14 @@ function createBackendClient({ app, spawn, getWin, getBrowserPanes, observeAutom
   const pending = new Map();
 function startBackend(directory) {
   const root = app.isPackaged ? process.resourcesPath : path.join(__dirname, '..', '..', '..');
+  const { resourceLayout, runtimeEnvironment } = require(app.isPackaged
+    ? '../shared/resource-layout.cjs' : '../../shared/resource-layout.cjs');
   const java = path.join(root, 'runtime', 'bin', 'java.exe');
   const jar = app.isPackaged ? path.join(root, 'backend.jar')
     : path.join(root, 'apps', 'backend', 'target', 'jharness-backend.jar');
   backend = spawn(existsSync(java) ? java : 'java', ['-Dfile.encoding=UTF-8', '-jar', jar, directory],
-    { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+      env: runtimeEnvironment(resourceLayout(root, path.dirname(directory))) });
   createInterface({ input: backend.stdout }).on('line', line => {
     let message;
     try { message = JSON.parse(line); } catch { return; }

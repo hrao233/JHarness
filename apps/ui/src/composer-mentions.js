@@ -19,8 +19,9 @@ function subsequence(value, query) {
   return false;
 }
 
-export function rankMentions(candidates, query) {
-  if (!query) return candidates.slice(0, 8);
+export function rankMentions(candidates, query, { limit = 8 } = {}) {
+  const cap = items => (Number.isFinite(limit) ? items.slice(0, limit) : items);
+  if (!query) return cap(candidates.slice());
   const needle = normalized(query);
   const matches = [];
   for (const candidate of candidates) {
@@ -34,8 +35,8 @@ export function rankMentions(candidates, query) {
     else continue;
     matches.push({ candidate, score });
   }
-  return matches.sort((a, b) => a.score - b.score
+  return cap(matches.sort((a, b) => a.score - b.score
       || a.candidate.name.length - b.candidate.name.length
       || a.candidate.name.localeCompare(b.candidate.name))
-    .slice(0, 8).map(match => match.candidate);
+    .map(match => match.candidate));
 }

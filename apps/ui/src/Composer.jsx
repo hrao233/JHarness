@@ -42,9 +42,21 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
   const searchFiles = searchOpen && mention.trigger === '@';
   const files = fileCache.projectId === projectId ? fileCache.files : null;
   const resources = mentionResources?.projectId === projectId ? mentionResources?.entries : null;
-  const fileMatches = searchFiles && files ? rankMentions(files, mention.query) : [];
-  const resourceMatches = searchOpen && resources ? rankMentions(resources.filter(item =>
-    item.kind === 'tool-plugin' || parts.length < 8), mention.query) : [];
+  const fileMatches = searchFiles && files ? rankMentions(files, mention.query, { limit: 20 }) : [];
+  const browseOrder = list => {
+    const custom = [];
+    const builtin = [];
+    for (const item of list) {
+      if (typeof item.scope === 'string' && item.scope.startsWith('builtin:')) builtin.push(item);
+      else custom.push(item);
+    }
+    return [...custom, ...builtin];
+  };
+  const eligibleResources = searchOpen && resources ? resources.filter(item =>
+    item.kind === 'tool-plugin' || parts.length < 8) : [];
+  const resourceMatches = searchOpen && resources
+    ? rankMentions(mention.query ? eligibleResources : browseOrder(eligibleResources), mention.query, { limit: Infinity })
+    : [];
   const matches = [...fileMatches, ...resourceMatches];
   const mentionGroups = [
     { label: t('项目文件', 'Project files'), entries: fileMatches, offset: 0 },
@@ -253,7 +265,7 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
             aria-selected={number === selectedIndex} className="menu-row"
             onMouseDown={event => event.preventDefault()} onClick={() => applyMention(item)}>
             <Icon size={16}/><span className="menu-copy">{item.name}
-              {type && <small>{type} · {item.scope === 'global' ? t('全局', 'Global') : t('项目', 'Project')}</small>}
+              {type && <small>{type}</small>}
             </span>
           </button>;
         })}
@@ -324,7 +336,7 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
                 <div className="menu-label">{kind === 'skill' ? 'Skills' : t('插件', "Plugins")}</div>
                 {entries?.length ? entries.map(part => <button type="button" className="menu-row" key={(part.scope || '') + part.source}
                   onClick={() => { addPart(part); setMenu(null); }}><Icon size={17}/>{part.name}
-                  {part.scope === 'global' && <small className="muted">{t('全局', 'Global')}</small>}</button>)
+                  </button>)
                   : <div className="menu-empty">{entries
                     ? (kind === 'skill' ? t('暂无可用 Skill', 'No skills available') : t('暂无可用插件资源', 'No plugin resources available'))
                     : t('正在加载…', 'Loading…')}</div>}

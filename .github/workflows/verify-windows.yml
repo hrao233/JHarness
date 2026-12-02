@@ -20,6 +20,9 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Install Node dependencies
         run: npm ci
       - name: Run full Java verification
@@ -31,6 +34,10 @@ jobs:
         shell: pwsh
         run: |
           & "$env:JAVA_HOME\bin\jlink.exe" --add-modules java.se,jdk.unsupported,jdk.crypto.ec,jdk.charsets,jdk.zipfs --strip-debug --no-header-files --no-man-pages --compress=2 --output runtime
+      - name: Build bundled document runtime
+        shell: pwsh
+        run: |
+          python packaging/windows/prepare-documents.py
       - name: Build and test the desktop and CLI
         shell: pwsh
         run: |

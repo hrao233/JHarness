@@ -4,6 +4,7 @@ const { mkdir, mkdtemp, rm, writeFile } = require('node:fs/promises');
 const path = require('node:path');
 const { tmpdir } = require('node:os');
 const { importAttachment, projectParts } = require('../electron/context-parts.cjs');
+const { resourceLayout } = require('../../shared/resource-layout.cjs');
 
 test('import native file selections and find local skill and plugin instructions', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'jharness-parts-'));
@@ -48,8 +49,7 @@ test('import native file selections and find local skill and plugin instructions
     const combined = await projectParts(root, path.join(root, 'user'));
     assert.deepEqual(combined.filter(part => part.name === 'shared').map(({ scope, source, text }) =>
       [scope, source, text]), [
-      [undefined, path.join('skills', 'shared', 'SKILL.md'), 'Local instructions.'],
-      ['global', path.join('skills', 'shared', 'SKILL.md'), 'Global instructions.']
+      [undefined, path.join('skills', 'shared', 'SKILL.md'), 'Local instructions.']
     ]);
     assert.ok(combined.some(part => part.kind === 'plugin' && part.scope === 'global'
       && part.text === 'Global plugin instructions.'));
@@ -57,7 +57,7 @@ test('import native file selections and find local skill and plugin instructions
       await file('user/skills/extra-' + String(index).padStart(2, '0') + '/SKILL.md', 'Extra instructions ' + index);
     }
     const catalog = await projectParts(root, path.join(root, 'user'), { metadataOnly: true });
-    assert.equal(catalog.filter(part => part.scope === 'global' && part.kind === 'skill').length, 56);
+    assert.equal(catalog.filter(part => part.scope === 'global' && part.kind === 'skill').length, 55);
     const lateSkill = catalog.find(part => part.name === 'extra-54');
     assert.equal(lateSkill.text, undefined);
     const scoped = await projectParts(root, path.join(root, 'user'), { requested: [lateSkill] });
@@ -65,5 +65,58 @@ test('import native file selections and find local skill and plugin instructions
   } finally {
     assert.equal(path.dirname(path.resolve(root)), path.resolve(tmpdir()));
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('bundled skills deduplicate by precedence and reject shadowed selections', async () => {
+  const repoRoot = path.resolve(__dirname, '..', '..', '..');
+  const temp = await mkdtemp(path.join(tmpdir(), 'jharness-bundled-parts-'));
+  try {
+    const project = path.join(temp, 'project');
+    const data = path.join(temp, 'data');
+    await mkdir(project, { recursive: true });
+    const layout = resourceLayout(repoRoot, data);
+    assert.equal(layout.sources.length, 2);
+
+    const baseline = await projectParts(project, layout.user, { metadataOnly: true, sources: layout.sources });
+    const names = baseline.map(part => part.name).sort();
+    assert.deepEqual(names, [
+      'docx', 'frontend-design', 'pdf', 'pptx',
+      'skill-creator', 'systematic-debugging', 'webapp-testing', 'xlsx'
+    ]);
+    const builtinPdf = baseline.find(part => part.name === 'pdf');
+    assert.equal(builtinPdf.scope, 'builtin:documents');
+    assert.equal(builtinPdf.origin, '内置 · 文档工具');
+
+    // Personal skill overrides bundled skill of the same frontmatter name.
+    const personalPdfDir = path.join(layout.skills, 'custom-pdf-folder');
+    await mkdir(personalPdfDir, { recursive: true });
+    await writeFile(path.join(personalPdfDir, 'SKILL.md'),
+      '---\nname: pdf\ndescription: Personal PDF override\n---\nPersonal PDF body.');
+    const overridden = await projectParts(project, layout.user, { sources: layout.sources });
+    const pdfEntries = overridden.filter(part => part.name === 'pdf');
+    assert.equal(pdfEntries.length, 1);
+    assert.equal(pdfEntries[0].scope, 'global');
+    assert.match(pdfEntries[0].text, /Personal PDF body/);
+
+    // A stale request referencing the shadowed built-in skill must not revive it.
+    const stale = await projectParts(project, layout.user, {
+      sources: layout.sources, requested: [builtinPdf]
+    });
+    assert.deepEqual(stale, []);
+
+    // Project .agents/skills overrides both personal and project/skills.
+    await mkdir(path.join(project, 'skills', 'pdf'), { recursive: true });
+    await writeFile(path.join(project, 'skills', 'pdf', 'SKILL.md'),
+      '---\nname: pdf\ndescription: Project skills PDF\n---\nProject skills body.');
+    await mkdir(path.join(project, '.agents', 'skills', 'pdf'), { recursive: true });
+    await writeFile(path.join(project, '.agents', 'skills', 'pdf', 'SKILL.md'),
+      '---\nname: pdf\ndescription: Project agents PDF\n---\nAgents override body.');
+    const projectOverridden = await projectParts(project, layout.user, { sources: layout.sources });
+    const winner = projectOverridden.find(part => part.name === 'pdf');
+    assert.equal(winner.scope, undefined);
+    assert.match(winner.text, /Agents override body/);
+  } finally {
+    await rm(temp, { recursive: true, force: true, maxRetries: 5 });
   }
 });

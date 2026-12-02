@@ -1,19 +1,26 @@
 import React from 'react';
-import { Plus, Power, Puzzle, RefreshCw, Trash2 } from 'lucide-react';
+import { FolderInput, Plus, Power, Puzzle, RefreshCw, Trash2 } from 'lucide-react';
 
-export default function PluginsPanel({ panel, close, project, copy, addPart, busy, result, error, setGlobalPlugins, pluginProject, externalPlugins, mcpServers, pluginBusy, mcpForm, setMcpForm, installExternalPlugin, upgradeExternalPlugin, toggleExternalPlugin, uninstallExternalPlugin, saveMcpServer, mcpAction }) {
+export default function PluginsPanel({ panel, close, project, copy, addPart, busy, result, error, setGlobalPlugins, pluginProject, externalPlugins, mcpServers, pluginBusy, skillNotice, importSkill, mcpForm, setMcpForm, installExternalPlugin, upgradeExternalPlugin, toggleExternalPlugin, uninstallExternalPlugin, saveMcpServer, mcpAction }) {
   return <>
     {panel === 'plugins' && <>
       <div className="review-head"><span>Skill、插件资源与已安装工具</span>
         <button type="button" className="secondary" disabled={!!pluginBusy}
           onClick={installExternalPlugin}><Plus size={15}/>{pluginProject ? "为当前项目安装" : "为所有项目安装"}</button>
       </div>
+      <div className="settings-resources">
+        <button type="button" className="secondary" disabled={!!pluginBusy}
+          onClick={() => importSkill('zip')}><FolderInput size={15}/>导入技能 (ZIP)</button>
+        <button type="button" className="secondary" disabled={!!pluginBusy}
+          onClick={() => importSkill('folder')}><FolderInput size={15}/>导入技能 (文件夹)</button>
+      </div>
+      {skillNotice && <p className="success-text" role="status">{skillNotice}</p>}
       <div className="nav-list plugin-list">
         <div className="side-label">可用 Skill 与插件资源</div>
         {!result && !error && <p className="muted">正在读取资源…</p>}
         {result?.map(part => <button key={(part.scope || '') + part.kind + part.source} className="menu-row" disabled={busy || !project}
           onClick={() => { addPart(part); close(); }}>
-          <Puzzle size={17}/><span className="menu-copy">{part.name}<small>{part.scope === 'global' ? '全局' : '项目'} · {part.source}</small></span>
+          <Puzzle size={17}/><span className="menu-copy">{part.name}<small>{part.origin || (part.scope === 'global' ? '我的技能' : '项目提供')} · {part.source}</small></span>
         </button>)}
         {result?.length === 0 && <p className="muted">暂无可用的 Skill 或插件资源。</p>}
         <label className="side-label">外部插件范围 <select disabled={!!pluginBusy}

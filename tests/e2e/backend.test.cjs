@@ -167,7 +167,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     assert.ok(requests.filter(request => request.body.tools?.length).every(request =>
       request.body.tools.every(tool => ['read_file', 'list_files', 'search_files', 'search_text', 'edit_file',
         'create_file', 'delete_file', 'move_file', 'apply_patch',
-        'run_command', 'deliver_artifact', 'acceptance_write', 'todo_write',
+        'run_command', 'document_runtime', 'deliver_artifact', 'acceptance_write', 'todo_write',
         'start_background_command', 'list_background_commands', 'read_background_command', 'stop_background_command',
         'plan_enter', 'plan_write', 'plan_exit',
         'agent_spawn', 'agent_send', 'agent_list',
@@ -176,7 +176,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
         'web_search', 'browser_inspect', 'browser_task',
         'automation_list', 'automation_create', 'automation_update', 'automation_delete'].includes(tool.function.name))),
       JSON.stringify(firstChat.tools.map(tool => tool.function.name)));
-    assert.ok(['todo_write', 'acceptance_write', 'memory_save', 'memory_search', 'memory_get', 'session_search',
+    assert.ok(['todo_write', 'document_runtime', 'acceptance_write', 'memory_save', 'memory_search', 'memory_get', 'session_search',
       'session_list', 'session_history', 'search_text', 'load_skill_through_path', 'browser_task', 'browser_inspect',
       'delete_file', 'move_file', 'apply_patch', 'plan_write', 'agent_spawn',
       'automation_list', 'automation_create', 'automation_update', 'automation_delete'].every(name =>
@@ -1138,7 +1138,7 @@ test('read and edit project files, stream a reply, and reopen the session', { ti
     const replies = Promise.allSettled(Array.from({ length: 4 }, commit));
     try {
       await held;
-      assert.equal((await call('ping', {})).version, '0.2.0');
+      assert.equal((await call('ping', {})).version, '0.2.1');
       await assert.rejects(commit(), /请稍后重试/);
     } finally {
       releaseCommits();

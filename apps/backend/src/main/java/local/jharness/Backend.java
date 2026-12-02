@@ -217,7 +217,7 @@ public final class Backend {
                 case "browserNavigate", "browserControl" -> browsers.control(identifier(params,"projectId"),
                         request.path("method").asText().equals("browserNavigate") ? "navigate" : required(params,"action"),
                         params.path("url").asText());
-                case "ping" -> Map.of("version", "0.2.0");
+                case "ping" -> Map.of("version", "0.2.1");
                 case "testModel" -> testModel(params);
                 case "history" -> history(params);
                 case "memoryList" -> {

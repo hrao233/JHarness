@@ -45,8 +45,32 @@ test('backend jar and packaged directory stay within size budgets', async () => 
       existsSync(path.join(release, 'RELEASE_NOTES.md')),
       true,
       'packaged app must include release notes');
+    assert.equal(
+      existsSync(path.join(release, 'resources', 'app', 'desktop', 'skill-importer.cjs')),
+      true,
+      'packaged app must include the skill importer module');
+    assert.equal(
+      existsSync(path.join(release, 'resources', 'app', 'shared', 'resource-layout.cjs')),
+      true,
+      'packaged app must include the shared resource-layout module');
+    assert.equal(
+      existsSync(path.join(release, 'resources', 'bundled', 'catalog.json')),
+      true,
+      'packaged app must include the bundled skills catalog');
+    assert.equal(
+      existsSync(path.join(release, 'resources', 'document-runtime', 'document_tool.py')),
+      true,
+      'packaged app must include the bundled document tool');
+    assert.equal(
+      existsSync(path.join(release, 'resources', 'document-runtime', 'python', 'python.exe')),
+      true,
+      'packaged app must include the bundled Python runtime');
+    assert.equal(
+      existsSync(path.join(release, 'resources', 'document-runtime', 'libreoffice', 'program', 'soffice.com')),
+      true,
+      'packaged app must include the bundled LibreOffice runtime');
     const releaseBytes = await directoryBytes(release);
-    assert.ok(releaseBytes <= 450 * 1024 * 1024, `packaged directory is ${releaseBytes} bytes`);
+    assert.ok(releaseBytes <= 1400 * 1024 * 1024, `packaged directory is ${releaseBytes} bytes`);
   }
 });
 
@@ -72,7 +96,7 @@ test('backend answers a protocol ping within the startup budget', { timeout: 150
       pending.set(id, message => { clearTimeout(timer); resolve(message); });
       child.stdin.write(JSON.stringify({ id, method: 'ping', params: {} }) + '\n');
     });
-    assert.equal(response.result.version, '0.2.0');
+    assert.equal(response.result.version, '0.2.1');
     assert.ok(Date.now() - started < 8000, `backend did not answer within 8s: ${stderr}`);
   } finally {
     child.stdin.end();

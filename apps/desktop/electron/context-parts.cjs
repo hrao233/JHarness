@@ -1,6 +1,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { TextDecoder } = require('node:util');
+const YAML = require('yaml');
 
 const maxBytes = 64 * 1024;
 const maxImageBytes = 5 * 1024 * 1024;
@@ -167,7 +168,7 @@ async function importAttachment(target, kind, project) {
   return { name, kind: 'folder', text: prefix + '\n' + await folderListing(target) };
 }
 
-async function skillParts(root, scope, { metadataOnly = false, requested } = {}) {
+async function skillParts(root, scope, { metadataOnly = false, requested, origin } = {}) {
   const parts = [];
   const realRoot = await fs.realpath(root);
   async function inside(target) {
@@ -184,20 +185,25 @@ async function skillParts(root, scope, { metadataOnly = false, requested } = {})
     for (const entry of directories.filter(value => value.isDirectory() && visible(value))) {
       try {
         const skill = await inside(path.join(folder, entry.name, 'SKILL.md'));
-        const name = plugin ? plugin + ' / ' + entry.name : entry.name;
+        const content = await readText(skill);
+        const frontmatter = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+        const metadata = frontmatter ? YAML.parse(frontmatter[1]) : {};
+        const skillName = typeof metadata?.name === 'string' && metadata.name.trim() ? metadata.name.trim() : entry.name;
+        const name = plugin ? plugin + ' / ' + skillName : skillName;
         const part = { name, kind: plugin ? 'plugin' : 'skill',
-          source: path.relative(realRoot, skill), ...(scope === 'global' && { scope }) };
+          source: path.relative(realRoot, skill), ...(scope !== 'project' && { scope }),
+          ...(origin && { origin }) };
         if (requested && !requested.some(item =>
           item.source === part.source && item.kind === part.kind && item.scope === part.scope)) continue;
         if (metadataOnly) {
           if (!(await fs.stat(skill)).isFile()) continue;
-        } else part.text = await readText(skill);
+        } else part.text = content;
         parts.push(part);
       } catch { /* Skip absent or unreadable skill instructions. */ }
     }
   }
-  if (scope !== 'global') await scan(path.join(root, '.agents', 'skills'));
   await scan(path.join(root, 'skills'));
+  if (scope === 'project') await scan(path.join(root, '.agents', 'skills'));
   let plugins;
   const folder = path.join(root, 'plugins');
   try { plugins = await entries(await inside(folder)); } catch { return parts; }
@@ -216,14 +222,24 @@ async function skillParts(root, scope, { metadataOnly = false, requested } = {})
   return parts;
 }
 
-async function projectParts(root, userWorkspace, options) {
-  const local = root ? await skillParts(root, 'project', options) : [];
-  if (!userWorkspace) return local;
-  try { return local.concat(await skillParts(userWorkspace, 'global', options)); }
-  catch (error) {
-    if (error.code === 'ENOENT') return local;
-    throw error;
+async function projectParts(root, userWorkspace, options = {}) {
+  const effective = new Map();
+  // Resolve the effective catalog BEFORE filtering a requested attachment, so a
+  // stale selection cannot revive a shadowed skill. Same order as the backend.
+  const scanOptions = { ...options, requested: undefined };
+  const sources = [...(options.sources || []),
+    ...(userWorkspace ? [{ root: userWorkspace, scope: 'global' }] : []),
+    ...(root ? [{ root, scope: 'project' }] : [])];
+  for (const source of sources) {
+    try {
+      for (const part of await skillParts(source.root, source.scope, { ...scanOptions, origin: source.origin })) {
+        effective.set(part.kind + ':' + part.name, part);
+      }
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
+  const parts = [...effective.values()];
+  return options.requested ? parts.filter(part => options.requested.some(item =>
+    item.source === part.source && item.kind === part.kind && item.scope === part.scope)) : parts;
 }
 
 const label = part => ({ file: '文件', folder: '文件夹', image: '图片', skill: 'Skill', plugin: '插件 Skill' }[part.kind]

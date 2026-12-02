@@ -41,14 +41,30 @@ async function manifestPath(release) {
   return file;
 }
 
+const HASH_CONCURRENCY = 16;
+
+async function mapConcurrent(items, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  async function run() {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await worker(items[index], index);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(HASH_CONCURRENCY, items.length) }, run));
+  return results;
+}
+
 async function createManifest(root, { version, commit = 'unknown', sourceDirty = null } = {}) {
   const release = await fs.realpath(root);
   if (!version) throw new Error('release version is required');
   const file = await manifestPath(release);
-  const files = [];
-  for await (const { relative, target, size } of walkFiles(release)) {
-    files.push({ path: relative, size, sha256: await hashFile(target) });
-  }
+  const discovered = [];
+  for await (const entry of walkFiles(release)) discovered.push(entry);
+  const files = await mapConcurrent(discovered, async ({ relative, target, size }) => ({
+    path: relative, size, sha256: await hashFile(target)
+  }));
   files.sort((a, b) => a.path.localeCompare(b.path));
   const manifest = {
     format: FORMAT,
@@ -87,16 +103,21 @@ async function verifyManifest(root) {
   }
   let bytes = 0;
   // Resolve paths only from the actual directory tree, never from the manifest.
+  const checks = [];
   for await (const { relative, target, size } of walkFiles(release)) {
     const file = expected.get(relative);
     if (!file) throw new Error('发布清单未记录文件：' + relative);
-    if (size !== file.size || await hashFile(target) !== file.sha256) {
-      throw new Error('发布文件校验失败：' + relative);
-    }
+    if (size !== file.size) throw new Error('发布文件校验失败：' + relative);
+    checks.push({ relative, target, expectedHash: file.sha256 });
     bytes += size;
     expected.delete(relative);
   }
   if (expected.size > 0) throw new Error('发布包缺少文件：' + expected.keys().next().value);
+  await mapConcurrent(checks, async ({ relative, target, expectedHash }) => {
+    if (await hashFile(target) !== expectedHash) {
+      throw new Error('发布文件校验失败：' + relative);
+    }
+  });
   if (bytes !== manifest.bytes) throw new Error('发布清单总大小不匹配。');
   return {
     version: manifest.version,

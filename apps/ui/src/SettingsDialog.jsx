@@ -10,10 +10,12 @@ function modelForm(value, defaultModelId) {
 }
 
 export function SettingsDialog({ api, t, errorText, appearance, onAppearance, initialTab, models, defaultModelId,
-    auxModelId, selectedId, close, onSave, limit, onLimit }) {
+    auxModelId, selectedId, close, onSave, limit, onLimit, onSkillsChanged }) {
   const [tab, setTab] = useState(initialTab);
   const [appearanceBusy, setAppearanceBusy] = useState(false);
   const [appearanceError, setAppearanceError] = useState('');
+  const [skillBusy, setSkillBusy] = useState(false);
+  const [skillNotice, setSkillNotice] = useState('');
 
   async function saveAppearance(field, value) {
     setAppearanceBusy(true);
@@ -27,6 +29,28 @@ export function SettingsDialog({ api, t, errorText, appearance, onAppearance, in
     setAppearanceError('');
     try { await api.openGlobalResources(kind); }
     catch (error) { setAppearanceError(errorText(error)); }
+  }
+
+  async function importSkill(mode) {
+    setSkillBusy(true);
+    setAppearanceError('');
+    setSkillNotice('');
+    try {
+      const imported = await api.importSkill(mode);
+      if (imported?.skills?.length) {
+        const names = imported.skills.map(item => item.name).join('、');
+        const overrides = imported.skills.some(item => item.overridesBuiltin);
+        setSkillNotice(t(
+          `已导入技能：${names}（可在对话中输入 /${imported.skills[0].name} 使用${overrides ? '；同名项已优先覆盖内置版本' : ''}）`,
+          `Imported: ${names} (type /${imported.skills[0].name} in chat${overrides ? '; overrides built-in skill' : ''})`
+        ));
+        onSkillsChanged?.();
+      }
+    } catch (error) {
+      setAppearanceError(errorText(error));
+    } finally {
+      setSkillBusy(false);
+    }
   }
 
   const [limitValue, setLimitValue] = useState(String(limit));
@@ -76,13 +100,13 @@ export function SettingsDialog({ api, t, errorText, appearance, onAppearance, in
   }
 
   return <dialog ref={panel} className="dialog settings-dialog"
-    onCancel={event => { event.preventDefault(); if (!busy && !appearanceBusy) close(); }}>
+    onCancel={event => { event.preventDefault(); if (!busy && !appearanceBusy && !skillBusy) close(); }}>
     <div className="dialog-head"><h2>{t('设置', 'Settings')}</h2>
-      <button aria-label={t('关闭', 'Close')} disabled={busy || appearanceBusy} onClick={close}><X size={18}/></button></div>
+      <button aria-label={t('关闭', 'Close')} disabled={busy || appearanceBusy || skillBusy} onClick={close}><X size={18}/></button></div>
     <div className="view-switch settings-tabs" role="group" aria-label={t('设置分类', 'Settings sections')}>
       <button type="button" aria-pressed={tab === 'general'} disabled={busy}
         onClick={() => setTab('general')}>{t('通用', 'General')}</button>
-      <button type="button" aria-pressed={tab === 'models'} disabled={appearanceBusy}
+      <button type="button" aria-pressed={tab === 'models'} disabled={appearanceBusy || skillBusy}
         onClick={() => setTab('models')}>{t('模型与子代理', 'Models and subagents')}</button>
     </div>
     {tab === 'general' && <>
@@ -101,11 +125,14 @@ export function SettingsDialog({ api, t, errorText, appearance, onAppearance, in
         </select>
       </label>
       <div className="settings-resources">
-        <button className="secondary" onClick={() => openResources('skills')}>{t('打开全局 Skill 目录', 'Open global skills folder')}</button>
-        <button className="secondary" onClick={() => openResources('plugins')}>{t('打开全局插件资源目录', 'Open global plugin resources folder')}</button>
+        <button type="button" className="primary" disabled={skillBusy} onClick={() => importSkill('zip')}>{t('导入技能 (ZIP)', 'Import skill (ZIP)')}</button>
+        <button type="button" className="secondary" disabled={skillBusy} onClick={() => importSkill('folder')}>{t('导入技能 (文件夹)', 'Import skill (folder)')}</button>
+        <button type="button" className="secondary" disabled={skillBusy} onClick={() => openResources('skills')}>{t('打开我的技能文件夹', 'Open my skills folder')}</button>
+        <button type="button" className="secondary" disabled={skillBusy} onClick={() => openResources('plugins')}>{t('打开我的插件文件夹', 'Open my plugins folder')}</button>
       </div>
-      <p className="muted">{t('将含有 SKILL.md 的文件夹放入全局 Skill 目录。可执行工具插件可在「Skills 与插件」中为所有项目安装。',
-        'Put folders that contain SKILL.md in the global skills folder. Install tool plugins for all projects in Skills and plugins.')}</p>
+      <p className="muted">{t('PDF、Word、PPT、Excel 基础技能随程序提供。可直接导入下载的 ZIP 或技能文件夹，供所有项目使用；更新程序不会覆盖。工具插件在「Skills 与插件」中安装。',
+        'PDF, Word, PowerPoint, and Excel skills are included. Import downloaded ZIPs or skill folders for all projects; app updates preserve them. Install tool plugins in Skills and plugins.')}</p>
+      {skillNotice && <p className="success-text" role="status">{skillNotice}</p>}
       {appearanceError && <p className="error-text" role="alert">{appearanceError}</p>}
     </>}
     {tab === 'models' && <>

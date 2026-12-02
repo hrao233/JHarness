@@ -46,11 +46,24 @@ async function main() {
     assert.match(cliHelp, /jharness run/);
     const emptyData = path.join(data, 'empty');
     await mkdir(emptyData);
+    const cliDoctorRaw = await command(path.join(__dirname, '..', '..', 'release', 'win-unpacked',
+      'jharness-cli.cmd'), ['doctor', '--project', emptyData], { JHARNESS_DATA_DIR: emptyData });
+    const cliDoctor = JSON.parse(cliDoctorRaw);
+    assert.equal(cliDoctor.documentRuntimePresent, true, cliDoctorRaw);
+    assert.equal(cliDoctor.builtinSkills.length, 2, cliDoctorRaw);
+    await verifyBundledDocumentRuntime(path.join(data, 'documents'));
     const smoke = await run(emptyData);
     assert.match(smoke.text, /JHarness/);
     assert.match(smoke.taskCenter, /任务中心/);
     assert.match(smoke.taskCenter, /没有运行中或等待处理的任务/);
     assert.match(smoke.plugins, /尚未显式安装外部工具插件/);
+    assert.match(smoke.plugins, /导入技能 \(ZIP\)/);
+    assert.match(smoke.plugins, /导入技能 \(文件夹\)/);
+    for (const expectedSkill of ['内置 · 基础工作流', '内置 · 文档工具',
+      'frontend-design', 'skill-creator', 'systematic-debugging', 'webapp-testing',
+      'pdf', 'docx', 'pptx', 'xlsx']) {
+      assert.ok(smoke.plugins.includes(expectedSkill), 'Missing built-in skill in UI: ' + expectedSkill);
+    }
     assert.equal(smoke.header, '默认工作区');
     assert.equal(smoke.composerReady, true);
     assert.equal(smoke.projects.length, 1);
@@ -72,10 +85,11 @@ async function main() {
   }
 }
 
-function command(file, args) {
+function command(file, args, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.env.ComSpec || 'cmd.exe',
-      ['/d', '/s', '/c', 'call', file, ...args], { windowsHide: true });
+      ['/d', '/s', '/c', 'call', file, ...args],
+      { windowsHide: true, env: { ...process.env, ...extraEnv } });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', chunk => { stdout += chunk; });
@@ -91,6 +105,67 @@ function command(file, args) {
       else reject(new Error('packaged CLI failed\n' + stdout + stderr));
     });
   });
+}
+
+async function verifyBundledDocumentRuntime(directory) {
+  await mkdir(directory, { recursive: true });
+  const runtimeDir = path.join(__dirname, '..', '..', 'release', 'win-unpacked', 'resources', 'document-runtime');
+  const python = path.join(runtimeDir, 'python', 'python.exe');
+  const tool = path.join(runtimeDir, 'document_tool.py');
+  const execDoc = async args => {
+    const { stdout } = await promisify(execFile)(python, [tool, ...args], {
+      windowsHide: true, timeout: 120000,
+      env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' }
+    });
+    return JSON.parse(stdout);
+  };
+  const doctor = await execDoc(['doctor']);
+  assert.equal(doctor.offline, true);
+
+  // PDF
+  const pdfSpec = path.join(directory, 'pdf.json');
+  const pdfFile = path.join(directory, 'sample.pdf');
+  await writeFile(pdfSpec, JSON.stringify({ title: 'JHarness 发布包测试', paragraphs: ['离线 PDF 验证。'] }));
+  await execDoc(['create', pdfFile, '--spec', pdfSpec]);
+  const pdfInfo = await execDoc(['inspect', pdfFile]);
+  assert.match(pdfInfo.pages[0].text, /离线 PDF 验证/);
+  const pdfRender = await execDoc(['render', pdfFile, '--output', path.join(directory, 'pdf-pages')]);
+  assert.ok(pdfRender.images.length >= 1 && (await stat(pdfRender.images[0])).size > 1000);
+
+  // DOCX
+  const docxSpec = path.join(directory, 'docx.json');
+  const docxFile = path.join(directory, 'sample.docx');
+  await writeFile(docxSpec, JSON.stringify({ title: 'Word 验收', paragraphs: ['离线 Word 与 LibreOffice 渲染。'] }));
+  await execDoc(['create', docxFile, '--spec', docxSpec]);
+  const docxInfo = await execDoc(['inspect', docxFile]);
+  assert.ok(docxInfo.paragraphs.some(text => text.includes('离线 Word')));
+  const docxRender = await execDoc(['render', docxFile, '--output', path.join(directory, 'docx-pages')]);
+  assert.ok(docxRender.images.length >= 1 && (await stat(docxRender.images[0])).size > 1000);
+
+  // PPTX
+  const pptxSpec = path.join(directory, 'pptx.json');
+  const pptxFile = path.join(directory, 'sample.pptx');
+  await writeFile(pptxSpec, JSON.stringify({ slides: [
+    { title: '第一页', body: ['离线 PPTX 生成'] },
+    { title: '第二页', body: ['LibreOffice 渲染检查'] }
+  ] }));
+  await execDoc(['create', pptxFile, '--spec', pptxSpec]);
+  const pptxInfo = await execDoc(['inspect', pptxFile]);
+  assert.equal(pptxInfo.slides.length, 2);
+  const pptxRender = await execDoc(['render', pptxFile, '--output', path.join(directory, 'pptx-pages')]);
+  assert.equal(pptxRender.images.length, 2);
+
+  // XLSX + LibreOffice formula recalculation
+  const xlsxSpec = path.join(directory, 'xlsx.json');
+  const xlsxFile = path.join(directory, 'sample.xlsx');
+  await writeFile(xlsxSpec, JSON.stringify({ sheets: { Sheet1: [['A', 'B'], [12, 30], ['Sum', '=SUM(A2:B2)']] } }));
+  await execDoc(['create', xlsxFile, '--spec', xlsxSpec]);
+  const recalc = await execDoc(['convert', xlsxFile, '--format', 'xlsx', '--output', path.join(directory, 'recalc')]);
+  const { stdout: sumVal } = await promisify(execFile)(python, [
+    '-c', `import openpyxl; wb=openpyxl.load_workbook(r'${recalc.converted}', data_only=True); print(wb['Sheet1']['B3'].value)`
+  ], { windowsHide: true, timeout: 30000 });
+  assert.equal(sumVal.trim(), '42');
+  console.log('PACKAGED_DOCUMENT_RUNTIME_OK');
 }
 
 async function verifyInterruptedApproval(data) {
@@ -234,6 +309,7 @@ async function verifyDesktopConversation(data) {
     modePartial: '正在准备工具。',
     modeReply: '新工具集已生效。',
     file: 'ConversationSmoke.txt',
+    tokenUsage: { total: '2,500', cached: '1,500', rate: '75.0%' },
     content: 'Verified from the packaged desktop.',
     reply: '已按批准内容创建文件。'
   };
@@ -307,6 +383,9 @@ async function verifyDesktopConversation(data) {
         stages.push('approved');
         stream({ role: 'assistant', content: fixture.replyMarkdown || fixture.reply }, 'stop');
       }
+      response.write('data: ' + JSON.stringify({ id, object: 'chat.completion.chunk', choices: [],
+        usage: { prompt_tokens: 1000, completion_tokens: 250, total_tokens: 1250,
+          prompt_tokens_details: { cached_tokens: 750 } } }) + '\n\n');
       response.end('data: [DONE]\n\n');
     } catch (error) {
       fixtureError ??= error;

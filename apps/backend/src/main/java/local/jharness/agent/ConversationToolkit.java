@@ -72,6 +72,7 @@ final class ConversationToolkit {
         projectTools = new ProjectTools(request.project(), request.workspace(), write);
         for (var tool : request.pluginTools()) toolkit.registerTool(pluginGate.apply(tool, projectTools));
         toolkit.registerTool(projectTools);
+        toolkit.registerTool(new DocumentRuntimeTool());
         approvals.registerBrowser(toolkit, request, reports, runId, permission);
         command = new ProjectCommand(request.project(), operation, reports, runId);
         toolkit.registerTool(command);
@@ -133,6 +134,15 @@ final class ConversationToolkit {
                 .middleware(new ProjectContextMiddleware(request.project(), request.workspace(), request.permission()))
                 .maxIters(UNBOUNDED_STEPS);
         memory.configure(builder, request.auxiliary(), request.autoMemory());
+        String bundledSkills = System.getenv("JHARNESS_BUILTIN_SKILLS");
+        if (bundledSkills != null && !bundledSkills.isBlank()) {
+            for (var item : new com.fasterxml.jackson.databind.ObjectMapper().readTree(bundledSkills)) {
+                Path directory = Path.of(item.asText());
+                if (Files.isDirectory(directory)) {
+                    builder.skillRepository(new FileSystemSkillRepository(directory, false, "builtin", true));
+                }
+            }
+        }
         if (request.globalSkills() != null) {
             builder.skillRepository(new FileSystemSkillRepository(request.globalSkills(), false, "global", true));
         }
@@ -169,7 +179,7 @@ final class ConversationToolkit {
     static ToolsConfig allowedTools(Request request) {
         var names = new ArrayList<>(List.of("list_files", "read_file", "search_files", "search_text", "edit_file",
                 "create_file", "delete_file", "move_file", "apply_patch",
-                "run_command",
+                "run_command", "document_runtime",
                 "browser_task", "browser_inspect",
                 "deliver_artifact", "acceptance_write",
                 "plan_enter", "plan_write", "plan_exit",

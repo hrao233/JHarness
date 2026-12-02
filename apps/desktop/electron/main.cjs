@@ -14,6 +14,9 @@ const { readSettings, updateSettings, findProject, legacyProject, addProject,
   ensureDefaultWorkspace, insertProject, subagentLimit, appearance } = require(
   app.isPackaged ? '../shared/settings-store.cjs' : '../../shared/settings-store.cjs');
 const git = promisify(execFile);
+const { resourceLayout, initializeResources } = require(
+  app.isPackaged ? '../shared/resource-layout.cjs' : '../../shared/resource-layout.cjs');
+const resourceRoot = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '../../..');
 
 let win;
 let backend;
@@ -29,7 +32,9 @@ let worktreeManager;
 
 const attachments = new Map();
 const userWorkspace = () => path.join(dataDirectory, 'workspaces');
-const projectParts = (directory, options) => listSkillParts(directory, userWorkspace(), options);
+const projectParts = (directory, options) => listSkillParts(directory, userWorkspace(), {
+  ...options, sources: resourceLayout(resourceRoot, dataDirectory).sources
+});
 const effortValues = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const deepseekEfforts = ['none', 'low', 'high', 'max'];
 const automationScheduler = require('./automation-scheduler.cjs').createAutomationScheduler({
@@ -233,6 +238,7 @@ else {
     const directory = app.getPath('userData');
     mkdirSync(directory, { recursive: true });
     dataDirectory = directory;
+    initializeResources(resourceLayout(resourceRoot, directory));
     changeSettings(state => {
       ensureDefaultWorkspace(state, directory);
       if (!Array.isArray(state.models)) {

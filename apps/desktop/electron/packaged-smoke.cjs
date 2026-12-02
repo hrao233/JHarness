@@ -140,8 +140,9 @@ async function smokeTaskCenter() {
   const pluginDialog = await waitFor(
     () => document.querySelector('dialog.nav-plugins'), 'Plugin dialog did not open');
   await waitFor(
-    () => pluginDialog.innerText.includes('尚未显式安装外部工具插件'),
-    'External plugin empty state did not load');
+    () => pluginDialog.innerText.includes('尚未显式安装外部工具插件')
+      && pluginDialog.innerText.includes('内置 · 文档工具'),
+    'External plugin empty state or built-in skills did not load');
   return {
     title: document.title,
     text: document.body.innerText,
@@ -268,12 +269,21 @@ async function smokeConversationStage(stage, fixture) {
     const mention = text => Array.from(document.querySelectorAll('.mention-menu [role="option"]'))
       .find(option => option.innerText.includes(text));
     const key = value => input.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true }));
+    setValue(input, HTMLTextAreaElement.prototype, '/');
+    await waitFor(() => mention('review-guide') && mention('pdf') && mention('xlsx'),
+      'Slash browse menu truncated user or built-in skills beyond 8 items');
     setValue(input, HTMLTextAreaElement.prototype, '/review-g');
-    await waitFor(() => mention('review-guide')?.innerText.includes('全局'), 'Global Skill was missing from slash search');
+    await waitFor(() => mention('review-guide'), 'Global Skill was missing from slash search');
     key('Enter');
     await waitFor(() => !input.value && document.querySelector('.attachment[title*="review-guide"]'),
       'Slash selection did not attach the global Skill');
     document.querySelector('.attachment button[aria-label="移除 review-guide"]').click();
+    setValue(input, HTMLTextAreaElement.prototype, '/pdf');
+    await waitFor(() => mention('pdf'), 'Built-in pdf Skill was missing from slash search');
+    key('Enter');
+    await waitFor(() => !input.value && document.querySelector('.attachment[title*="pdf"]'),
+      'Slash selection did not attach the built-in pdf Skill');
+    document.querySelector('.attachment button[aria-label="移除 pdf"]').click();
     setValue(input, HTMLTextAreaElement.prototype, '@report-check');
     (await waitFor(() => mention('Report Helper / report-check'), 'Plugin Skill was missing from @ search')).click();
     await waitFor(() => document.querySelector('.attachment[title*="report-check"]'), 'Plugin Skill was not attached');
@@ -339,6 +349,13 @@ async function smokeConversationStage(stage, fixture) {
 
   await waitFor(() => document.querySelector('.user-msg')?.innerText === fixture.prompt && reply(fixture.reply),
     'Chat history did not contain the saved prompt and reply');
+  if (fixture.tokenUsage) {
+    await waitFor(() => {
+      const footer = document.querySelector('.bottom .token-usage')?.innerText || '';
+      return [fixture.tokenUsage.total, fixture.tokenUsage.cached, fixture.tokenUsage.rate]
+        .every(value => footer.includes(value));
+    }, 'Token footer did not retain session usage and cache rate after completion or restart');
+  }
   button(document.querySelector('.view-switch'), '最近会话').click();
   const saved = await waitFor(() => Array.from(document.querySelectorAll('.recent-session'))
     .find(session => session.innerText.trim() === fixture.prompt),

@@ -70,6 +70,9 @@ Agent 可以浏览目录、按名称查找、读取、编辑和新建项目内�
 
 ### 项目工具与记忆
 
+输入框上方持续显示当前会话累计 Token、输入、输出和缓存命中数量；对话结束后保留，重开会话时从日志恢复。
+缓存命中百分比按 `缓存命中 Token / 输入 Token × 100%` 计算，输入为零时显示 `—`。用量以模型返回并写入会话日志的数据为准。
+
 - `search_text` 搜索项目文本并返回路径、行号、扫描和跳过数量。单文件上限 8 MiB，每次搜索最多读取 64 MiB、检查 3000 个候选文件、遍历 32 层、返回 40 条命中。触及上限时可用 `path` 缩小到源码目录或单个文件继续搜索。`todo_write` 使用 AgentScope Core 的任务状态记录待办。`load_skill_through_path` 读取全局或项目 Skill 的说明和资源。
 - `web_fetch` 读取用户批准的 HTTP(S) 地址。若启动环境配置了 `TAVILY_API_KEY`，也可使用 `web_search`，每次会先显示并确认发送给 Tavily 的查询。
 - 原始会话继续保存在 AgentScope Session Log，`session_list`、`session_search` 和 `session_history` 可回查同项目的会话。会话变长时，Harness 压缩模型工作上下文，界面仍可读取原始对话。
@@ -84,14 +87,121 @@ Agent 可以浏览目录、按名称查找、读取、编辑和新建项目内�
 
 桌面为每个项目隔离 Chromium 会话。CLI 首次使用浏览器时会查找本机 Edge 或 Chrome，并在独立配置目录中以无头模式启动。CLI 遇到人工接管时会返回阻塞原因。网页登录状态不纳入 JHarness 备份。
 
+## 内置技能与插件目录结构
+
+JHarness 借鉴 Codex 的分层布局，将随版本交付的只读内置资源与持久化的用户扩展分开管理，桌面端和 CLI 共用同一套路径解析（`apps/shared/resource-layout.cjs`）：
+
+```text
+win-unpacked/                          # 随版本更新的程序与内置只读资源
+├─ JHarness.exe
+├─ jharness-cli.cmd
+└─ resources/
+   ├─ bundled/
+   │  ├─ catalog.json                  # 内置插件目录清单
+   │  └─ plugins/
+   │     ├─ core/1.0.0/skills/         # frontend-design、skill-creator、systematic-debugging、webapp-testing
+   │     └─ documents/1.0.0/skills/    # pdf、docx、pptx、xlsx
+   ├─ document-runtime/                # 随包离线 Python、文档处理库、document_tool.py 与无头 LibreOffice
+   └─ runtime/                         # 随包 Java 运行时
+
+%APPDATA%\JHarness\workspaces\         # 用户持久化扩展目录（升级程序保留）
+├─ skills\                             # 我的技能（对所有项目生效，可覆盖同名内置技能）
+└─ plugins\                            # 我的插件资源与外部插件注册信息
+```
+
+内置文档技能（`pdf`、`docx`、`pptx`、`xlsx`）搭配 `document_runtime` 只读发现工具与随包离线运行时，首次启动即可读取、创建、编辑并渲染检查 PDF、Word、PowerPoint 和 Excel，无需额外安装 Python 或 Office。
+
+## 为其他人配置 Skill 和插件
+
+普通 Skill 适合分发任务流程、说明、脚本和参考资料；可执行工具插件适合给助手增加可调用的工具。
+分享时建议发带版本号的 ZIP 或固定 Git 提交，并附安装步骤和一条验证请求。接收方按下面的目录或安装入口配置。
+
+### 普通 Skill
+
+推荐随项目分发，目录固定为：
+
+```text
+项目根目录/
+  .agents/
+    skills/
+      java-review/
+        SKILL.md
+        references/    # 可选
+        scripts/       # 可选
+```
+
+`SKILL.md` 使用 UTF-8 编码，至少提供名称、适用场景和具体步骤，例如：
+
+```markdown
+---
+name: java-review
+description: 检查 Java 代码的正确性、异常处理和测试覆盖，在用户要求代码审查时使用。
+---
+
+先阅读项目 README 和构建配置，再检查用户指定的代码。
+按问题严重程度列出文件位置、触发条件和修复建议。
+如果需要补充约定，读取 references/ 下对应文档。
+运行脚本前先确认运行环境，并遵守当前会话的命令审批设置。
+```
+
+安装和验证：
+
+1. 将整个 `java-review` 文件夹放入项目的 `.agents/skills/`，保留参考文件和脚本的相对路径。
+2. 在 JHarness 打开该项目。输入 `/java-review`，从候选列表选中 Skill 后发送“请使用这个 Skill 检查当前项目”。也可用输入框的「＋」选择。
+3. 确认选中项出现在输入框附件中。自动按需加载时，对话中的 `load_skill_through_path` 工具记录可用于核对实际读取。
+4. 修改或新增 Skill 后，在上一轮结束后发送新消息；已经运行的任务继续使用其现有运行时。
+
+如果希望所有项目都能使用，推荐直接在 **「Skills 与插件」** 或 **「设置 → 通用」** 点击 **「导入技能 (ZIP)」** / **「导入技能 (文件夹)」**（默认打开系统下载目录，会自动识别并剥离多余外层目录、校验 `SKILL.md` 并在重名时提示确认）；也可以点击「打开我的技能文件夹」手动放入。
+Windows 默认位置是 `%APPDATA%\JHarness\workspaces\skills\java-review\SKILL.md`；自定义数据目录时以应用打开的目录为准。应用升级不会覆盖此目录。
+
+加载规则：
+
+- 运行时与界面按相同优先级依次合并：内置插件技能（`resources/bundled/plugins/*/skills`）→ 我的技能（`workspaces/skills`）→ 项目 `skills` → 项目 `.agents/skills`。按 frontmatter 中的 `name` 去重，同名时后者覆盖前者；界面 `/` 菜单只展示实际生效项，来源在「Skills 与插件」面板查看。
+- 每个根目录只扫描下一层 Skill 文件夹，不会递归查找任意深度的 `SKILL.md`。项目中尚不存在的 Skill 根目录会在下一轮创建运行时时纳入。
+- 模型先获得名称、描述和 Skill 标识构成的目录；需要时通过 `load_skill_through_path` 读取正文和引用资料。手动添加附件则把选中的说明送入当前消息。
+- 每次构造模型请求时，运行时会刷新已登记目录中的 Skill 列表；正文和支持文件按需读取。新增一个原本不存在的项目 Skill 根目录时，下一轮会登记它。
+- JHarness 不会自动扫描其他助手的用户 Skill 目录。仅将文件放到 `.codex/skills` 或 `.claude/skills` 不会让 JHarness 自动加载它们。
+- 除随包提供的 PDF/Word/PPT/Excel 文档运行时外，自定义 Skill 不会自动安装额外运行时或依赖；需要脚本的 Skill 应在分发包中说明依赖要求。
+
+### 可执行工具插件
+
+向别人提供完整插件目录，其中包含 `jharness-plugin.json`、入口脚本和运行所需文件。
+清单和 JSON Lines 协议见 [外部工具插件](docs/plugins/external-tools.md)，最小示例见 [Echo 插件](tests/fixtures/plugin-echo)。
+
+1. 将插件解压到固定目录，按插件说明安装运行时和依赖。例如 `executable: "node"` 要求系统 `PATH` 中可找到 Node.js。
+2. 打开「Skills 与插件」，选择范围「当前项目」或「所有项目」，点击相应的安装按钮，选择包含清单的目录。
+3. 手动安装后默认停用；点击「已停用」切换到「已启用」。下一轮消息才能使用这些工具。
+4. 明确要求调用插件清单中的工具，并核对对话工具记录与输出。修改源码后点击「检查更新」，核对文件变化并确认更新；安装使用批准的快照，不会直接跟随源码目录变化。
+
+同一插件 ID 的项目登记优先于全局登记，包括项目版本已停用的情况。分享插件目录和安装步骤即可，接收方需要自行完成安装登记。
+
+### 插件附带的 Skill 资源
+
+带 `.codex-plugin/plugin.json` 的资源包支持以下结构：
+
+```text
+项目根目录/plugins/my-pack/
+  .codex-plugin/plugin.json
+  skills/java-review/SKILL.md
+```
+
+`plugin.json` 最小内容为 `{"name":"My Pack","skills":"skills"}`。
+个人资源包放在 `%APPDATA%\JHarness\workspaces\plugins\my-pack\`，也可从「设置 → 通用 → 打开我的插件文件夹」打开目录。
+这些资源通过 `/`、`＋` 或「Skills 与插件」选择后附到消息；不会仅因资源包存在就注册其中的可执行工具。
+若希望 Skill 自动进入模型的按需加载目录，使用前面的普通 Skill 安装位置。
+
+MCP 服务则在「Skills 与插件 → 添加 MCP 服务」配置传输方式、命令及参数或服务地址；它使用独立配置入口。
+
 ## 开发
 
-需要 Windows x64、JDK 17+、Maven 和 Node.js 22.13 或更高版本。根目录的 `pom.xml` 是唯一的 Java 构建入口，所有运行时模块都在本仓库内构建，不需要预先安装 AgentScope Maven 构件。
+需要 Windows x64、JDK 17+、Maven、Python 3.11+ 和 Node.js 22.13 或更高版本。根目录的 `pom.xml` 是唯一的 Java 构建入口，所有运行时模块都在本仓库内构建，不需要预先安装 AgentScope Maven 构件。
 
 ```text
 libs/agent-core/        ReAct、消息、事件、工具、中间件、权限与状态
 libs/agent-harness/     会话、上下文、工作区、记忆、Skill、审批与插件
 libs/model-openai/      OpenAI 兼容与 DeepSeek 选项
+bundled/                随版本交付的内置插件与适配技能（核心工作流、文档工具）
+apps/shared/            桌面与 CLI 共享的设置与资源布局解析
 apps/backend/           桌面 JSON 管道和 JHarness 产品逻辑
 apps/desktop/           Electron 生命周期与安全存储
 apps/ui/                React 界面
@@ -108,13 +218,14 @@ apps/ui/                React 界面
 
 普通会话使用直接流式执行；选择「可续跑任务」时，桌面入口切换到 `AgentSession` 的持久任务路径。结构化输出、备用模型和原生外部工具回填仍需要各自的应用入口。
 
-然后在 JHarness 根目录运行。先清除 `ELECTRON_RUN_AS_NODE`，用 JDK 17 生成随包分发的运行时。
+然后在 JHarness 根目录运行。先清除 `ELECTRON_RUN_AS_NODE`，生成 Java 运行时与离线文档运行时。
 
 ```powershell
 Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 npm ci
 mvn -B -T1C clean verify
 & "$env:JAVA_HOME\bin\jlink.exe" --add-modules java.se,jdk.unsupported,jdk.crypto.ec,jdk.charsets,jdk.zipfs --strip-debug --no-header-files --no-man-pages --compress=2 --output runtime
+python packaging/windows/prepare-documents.py
 npm test
 npm run package:win
 npm run verify:release
@@ -129,6 +240,6 @@ npm run test:packaged-recovery
 
 `npm run package:win` 还会隐藏启动打包后的 Electron 应用，等待 React 渲染完成后检查页面文本，避免生成只因路径错误而白屏的 EXE。实际可用产物位于 `release/win-unpacked/JHarness.exe`。
 
-Windows 便携包包含 [版本说明](docs/releases/0.2.0.md)和逐文件 SHA-256 清单。清单记录构建时的 Git 提交和工作区状态；校验会检查包内文件是否有缺失、多出或变化。用 `npm run verify:release` 校验本地包，下载 CI 构建并解压后可用 `npm run verify:release -- <解压目录>` 校验。
+Windows 便携包包含 [版本说明](docs/releases/0.2.1.md)和逐文件 SHA-256 清单。清单记录构建时的 Git 提交和工作区状态；校验会检查包内文件是否有缺失、多出或变化。用 `npm run verify:release` 校验本地包，下载 CI 构建并解压后可用 `npm run verify:release -- <解压目录>` 校验。
 
 [产品成熟度路线图](docs/roadmap/jharness.md)列出了当前状态、后续阶段和每阶段的验收场景。[迁移进度](docs/progress/agentscope-lite.md)记录 AgentScope Lite 的迁移结果与验证。[架构](docs/architecture/agentscope-lite.md)、[设计决策](docs/decisions/)和[调研](docs/research/harness-landscape.md)提供技术背景。

@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "plugins": [
+    { "id": "core", "name": "基础工作流", "version": "1.0.0", "path": "plugins/core/1.0.0" },
+    { "id": "documents", "name": "文档工具", "version": "1.0.0", "path": "plugins/documents/1.0.0" }
+  ]
+}

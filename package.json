@@ -1,9 +1,11 @@
 {
   "name": "jharness",
   "productName": "JHarness",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
-  "engines": { "node": ">=22.13.0" },
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "main": "apps/desktop/electron/main.cjs",
   "scripts": {
     "build": "npm run build:ui",
@@ -23,7 +25,8 @@
     "react-dom": "19.2.0",
     "react-markdown": "10.1.0",
     "remark-gfm": "4.0.1",
-    "ws": "8.23.0"
+    "ws": "8.23.0",
+    "yaml": "2.8.2"
   },
   "devDependencies": {
     "electron": "42.0.0",

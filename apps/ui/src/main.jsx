@@ -8,6 +8,7 @@ import { MemoryPanel } from './MemoryPanel.jsx';
 import { SettingsDialog } from './SettingsDialog.jsx';
 import { translator } from './locale.js';
 import { ErrorBoundary } from './ErrorBoundary.jsx';
+import { TokenUsage, addTokenUsage } from './TokenUsage.jsx';
 import './style.css';
 
 const api = window.jharness;
@@ -87,6 +88,7 @@ function App() {
   const [browserBusy, setBrowserBusy] = useState(false);
   const [phase, setPhase] = useState(null);
   const [usage, setUsage] = useState(null);
+  const usageRequest = useRef(0);
   const [notice, setNotice] = useState('');
   const [showSettings, setShowSettings] = useState(null);
   const appearance = data.appearance || defaultAppearance;
@@ -187,6 +189,20 @@ function App() {
     return state;
   }
 
+  async function loadUsage(target) {
+    const request = ++usageRequest.current;
+    const activeRun = running.current;
+    try {
+      const snapshot = await api.context(target.project, target.session);
+      if (selection.current === target && request === usageRequest.current
+          && !activeRun && !running.current) {
+        setUsage({ target, ...snapshot.tokenUsage });
+      }
+    } catch {
+      // Keep the last observed usage if the archive is temporarily unavailable.
+    }
+  }
+
   const taskRequest = useRef(null);
   async function loadTask(target) {
     if (!target?.session) return null;
@@ -232,6 +248,7 @@ function App() {
     const next = { project: p.id, session: s?.id };
     selection.current = next;
     setSelected(next);
+    setUsage(null);
     setModelId(s?.modelId || '');
     setEffort(s?.effort || '');
     setFast(s?.fast === true);
@@ -255,7 +272,7 @@ function App() {
     if (!s) return;
     void loadTask(next);
     try {
-      const history = await api.history(p.id, s.id);
+      const [history] = await Promise.all([api.history(p.id, s.id), loadUsage(next)]);
       if (selection.current === next) setItems(history);
     } catch (error) {
       if (selection.current === next) setNotice(errText(error));
@@ -307,6 +324,7 @@ function App() {
           void loadTask(target);
           if (message.event === 'done') {
             void refresh();
+            void loadUsage(target);
             api.history(target.project, target.session).then(history => {
               if (selection.current === target && !running.current) setItems(history);
             }).catch(() => {});
@@ -324,6 +342,7 @@ function App() {
         setBrowserBusy(false);
         setPhase(null);
         setApprovals([]);
+        if (selection.current === current.selection) void loadUsage(current.selection);
         if (current.afterPermissionChange && selection.current === current.selection) {
           void current.afterPermissionChange();
         } else if (data.status && selection.current === current.selection) void loadTask(current.selection);
@@ -357,7 +376,12 @@ function App() {
         return setPhase(data);
       }
       if (event === 'usage') {
-        setUsage({ sessionId: current.selection?.session, ...data });
+        ++usageRequest.current;
+        setUsage(previous => {
+          const base = previous?.target === current.selection
+            ? (previous.runId === current.id ? previous.base : addTokenUsage(null, previous)) : null;
+          return { target: current.selection, runId: current.id, base, ...addTokenUsage(base, data) };
+        });
         return;
       }
       const step = current.step;
@@ -912,10 +936,6 @@ function App() {
         status={run && !approvals.length ? (phase
           ? '第 ' + phase.step + ' 步 · '
             + ({ acting: t('执行工具', "Running tools"), reasoning: t('请求模型', "Calling model"), summary: t('整理本轮结果', "Preparing result") }[phase.phase] || t('执行中', "Running"))
-            + (usage?.sessionId === session?.id && usage.totalTokens > 0
-              ? ` · 已用 ${usage.totalTokens.toLocaleString()} tokens`
-                + (usage.cachedTokens > 0 ? `（缓存命中 ${usage.cachedTokens.toLocaleString()}）` : '')
-              : '')
           : t('正在准备…', "Getting ready…")) : null}
         copy={copy} quote={run || loading ? null : quote} saved={bookmarks} onSave={saveBookmark}
         onFork={run || loading ? null : forkMessage}
@@ -954,6 +974,7 @@ function App() {
         {project && <InterruptedApprovals key={project.id} projectId={project.id} api={api} errorText={errText}/>}
         {notice && <div className="notice" role="alert"><CircleHelp size={16}/>{notice}
           <button aria-label={t('关闭提示', "Dismiss notice")} onClick={() => setNotice('')}><X size={15}/></button></div>}
+        <TokenUsage usage={usage?.target === selected ? usage : null} t={t}/>
         <Composer t={t} draft={draft} setDraft={setDraft} project={project} loading={loading}
           sendBlocked={!!rerunning || !!task || taskPending || !!taskError} run={run} send={send} stop={stop}
           canSteer={!!run && !starting} queueTask={durable ? queueTask : null} changingPermission={starting}
@@ -975,9 +996,11 @@ function App() {
       rerunning={rerunning} rerunCommand={rerunCommand}
       project={project} session={session} bookmarks={bookmarks} openChat={openChat} removeBookmark={removeBookmark}
       copy={copy} addPart={part => appendParts([part])} busy={!!run} api={api} errorText={errText}
+      onPartsChanged={() => { setAvailableParts(null); void loadParts(); }}
       onWorktreesChanged={worktreesChanged} openWorktree={target => select(target, target.sessions[0])}/>}
     {showSettings && <SettingsDialog api={api} t={t} errorText={errText} initialTab={showSettings}
       appearance={appearance} onAppearance={next => setData(state => ({ ...state, appearance: next }))}
+      onSkillsChanged={() => { setAvailableParts(null); void loadParts(); }}
       limit={data.subagentLimit || 4} onLimit={state => setData(state)} models={data.models} defaultModelId={data.defaultModelId} auxModelId={data.auxModelId} selectedId={model?.id}
       close={() => setShowSettings(null)} onSave={({ savedModelId, ...state }) => {
         setData(state);

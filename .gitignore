@@ -2,6 +2,8 @@ node_modules/
 /dist/
 /release/
 /runtime/
+/document-runtime/
+/.cache/
 target/
 apps/backend/target/
 **/.flattened-pom.xml

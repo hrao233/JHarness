@@ -1,5 +1,7 @@
-function registerIpcSettings({ handleMain, getWin, call, publicSettings, changeSettings, randomUUID, dialog,
-    createMcpActions, modelInput, resolveEffort, safeStorage, subagentLimit, appearance, userWorkspace, path, shell, mkdirSync }) {
+const { prepareSkillImport, applySkillImport } = require('./skill-importer.cjs');
+
+function registerIpcSettings({ handleMain, getWin, call, publicSettings, changeSettings, randomUUID, dialog, app,
+    createMcpActions, modelInput, resolveEffort, safeStorage, subagentLimit, appearance, userWorkspace, projectParts, path, shell, mkdirSync }) {
   handleMain('jh:set-appearance', (_, input) => {
     const next = appearance({ appearance: input });
     if (next.theme !== input?.theme || next.language !== input?.language) throw new Error('主题或语言选项无效。');
@@ -12,6 +14,48 @@ function registerIpcSettings({ handleMain, getWin, call, publicSettings, changeS
     mkdirSync(folder, { recursive: true });
     const error = await shell.openPath(folder);
     if (error) throw new Error(error);
+  });
+  handleMain('jh:import-skill', async (_, mode = 'zip') => {
+    if (mode !== 'zip' && mode !== 'folder') throw new Error('无效的技能导入方式。');
+    let defaultPath;
+    try { defaultPath = app?.getPath?.('downloads'); } catch { /* optional */ }
+    const result = await dialog.showOpenDialog(getWin(), mode === 'zip' ? {
+      title: '导入技能压缩包（ZIP）',
+      ...(defaultPath && { defaultPath }),
+      properties: ['openFile'],
+      filters: [{ name: 'Skill 压缩包 (*.zip)', extensions: ['zip'] }]
+    } : {
+      title: '导入技能文件夹',
+      ...(defaultPath && { defaultPath }),
+      properties: ['openDirectory']
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const skillsDir = path.join(userWorkspace(), 'skills');
+    const existingCatalog = projectParts ? await projectParts(null, { metadataOnly: true }) : [];
+    const builtinNames = new Set(existingCatalog
+      .filter(part => typeof part.scope === 'string' && part.scope.startsWith('builtin:'))
+      .map(part => part.name));
+    const prepared = await prepareSkillImport(result.filePaths[0], skillsDir, builtinNames);
+    try {
+      const conflicts = prepared.skills.filter(item => item.existingDir);
+      if (conflicts.length) {
+        const answer = await dialog.showMessageBox(getWin(), {
+          type: 'question',
+          message: '覆盖已有的个人技能？',
+          detail: '以下技能已存在于我的技能文件夹中：\n'
+            + conflicts.map(item => '• ' + item.name).join('\n')
+            + '\n\n选择“覆盖导入”将替换为新版本。',
+          buttons: ['取消', '覆盖导入'],
+          defaultId: 0,
+          cancelId: 0
+        });
+        if (answer.response !== 1) return { canceled: true };
+      }
+      const skills = await applySkillImport(prepared, skillsDir, { overwrite: true });
+      return { skills, directory: skillsDir };
+    } finally {
+      await prepared.cleanup();
+    }
   });
   handleMain('jh:external-plugins', (_, projectId) => call('listExternalPlugins', { projectId }));
   handleMain('jh:install-external-plugin', async (_, projectId) => {

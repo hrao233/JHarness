@@ -7,12 +7,13 @@ const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const readlinePromises = require('node:readline/promises');
+const { resourceLayout, initializeResources, runtimeEnvironment } = require('../shared/resource-layout.cjs');
 
 const { readSettings, updateSettings, findProject, legacyProject, addProject,
   ensureDefaultWorkspace, defaultWorkspaceDirectory, subagentLimit } = require('../shared/settings-store.cjs');
 
 const ROOT = path.resolve(__dirname, '..', '..');
-const VERSION = '0.2.0';
+const VERSION = '0.2.1';
 const ID = /^[a-f0-9-]{36}$/;
 
 function usage() {
@@ -158,7 +159,8 @@ function runtime(options, dataDirectory) {
     : existsSync(bundledJava) ? bundledJava : 'java';
   if (!existsSync(jar)) throw new Error('找不到后端 JAR：' + jar);
   const workspace = path.join(dataDirectory, 'workspaces');
-  return { java, jar, workspace };
+  const resources = resourceLayout(ROOT, dataDirectory);
+  return { java, jar, workspace, resources, env: runtimeEnvironment(resources) };
 }
 
 function modelOptions(options) {
@@ -183,7 +185,7 @@ class Backend {
   constructor(runtimeConfig) {
     this.child = spawn(runtimeConfig.java,
       ['-Dfile.encoding=UTF-8', '-jar', runtimeConfig.jar, runtimeConfig.workspace],
-      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: runtimeConfig.env });
     this.child.stdin.on('error', error => this.fail(error.message));
     this.stopped = new Promise(resolve => this.child.once('close', resolve));
     this.pending = new Map();
@@ -271,6 +273,7 @@ class Backend {
 }
 
 async function run(options, dataDirectory) {
+  initializeResources(resourceLayout(ROOT, dataDirectory));
   const message = options.message.join(' ').trim();
   if (!message) throw new Error('请提供任务内容。');
   const model = modelOptions(options);
@@ -408,6 +411,12 @@ async function doctor(options, dataDirectory) {
     dataDirectory,
     backendJar: runtimeOptions.jar,
     java: runtimeOptions.java,
+    skillsDirectory: runtimeOptions.resources.skills,
+    pluginsDirectory: runtimeOptions.resources.plugins,
+    builtinSkills: runtimeOptions.resources.sources.map(source => source.skills),
+    documentPython: runtimeOptions.env.JHARNESS_PYTHON,
+    documentRuntimePresent: existsSync(runtimeOptions.env.JHARNESS_PYTHON)
+      && existsSync(path.join(runtimeOptions.resources.runtime, 'libreoffice', 'program', 'soffice.exe')),
     modelConfigured: Boolean(process.env.JHARNESS_API_KEY && process.env.JHARNESS_MODEL)
   }, null, 2));
   return 0;

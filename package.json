@@ -1,7 +1,7 @@
 {
   "name": "jharness",
   "productName": "JHarness",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "engines": {
     "node": ">=22.13.0"

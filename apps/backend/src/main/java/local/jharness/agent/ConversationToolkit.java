@@ -131,7 +131,9 @@ final class ConversationToolkit {
                         .model(request.compactionModel()).build())
                 .disableDefaultWorkspaceSkills()
                 .disableAtPathExpansion()
-                .middleware(new ProjectContextMiddleware(request.project(), request.workspace(), request.permission()))
+                .middleware(new ProjectContextMiddleware(
+                        request.project(), request.workspace(), request.permission(),
+                        request.presetName(), request.presetInstructions()))
                 .maxIters(UNBOUNDED_STEPS);
         memory.configure(builder, request.auxiliary(), request.autoMemory());
         String bundledSkills = System.getenv("JHARNESS_BUILTIN_SKILLS");

@@ -217,7 +217,7 @@ public final class Backend {
                 case "browserNavigate", "browserControl" -> browsers.control(identifier(params,"projectId"),
                         request.path("method").asText().equals("browserNavigate") ? "navigate" : required(params,"action"),
                         params.path("url").asText());
-                case "ping" -> Map.of("version", "0.2.1");
+                case "ping" -> Map.of("version", "0.2.2");
                 case "testModel" -> testModel(params);
                 case "history" -> history(params);
                 case "memoryList" -> {
@@ -849,13 +849,19 @@ public final class Backend {
                 })
                 .sorted()
                 .forEach(config::add);
+        String presetName = params.path("presetName").asText("").trim();
+        if (presetName.length() > 64) presetName = presetName.substring(0, 64);
+        String presetInstructions = params.path("presetInstructions").asText("").trim();
+        if (presetInstructions.length() > 4000) presetInstructions = presetInstructions.substring(0, 4000);
+        config.add(presetName);
+        config.add(presetInstructions);
         String fingerprint = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
                 .digest(json.writeValueAsBytes(config)));
         return new ConversationRuntime.Request(workspace(params), project, runtimeContext, message,
                 task, model, auxiliary, autoMemory, permission, List.copyOf(tools), local, browsers,
                 vision,
                 automations, fingerprint, backgroundProcesses, hasExplicitAux || autoMemory ? auxiliary : model,
-                Files.createDirectories(dataDirectory.resolve("skills")));
+                Files.createDirectories(dataDirectory.resolve("skills")), presetName, presetInstructions);
     }
 
     private List<DurableApprovalStore.ApprovalRecord> listApprovals(JsonNode params) throws Exception {

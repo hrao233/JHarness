@@ -58,7 +58,7 @@ public final class ConversationRuntime implements AutoCloseable {
             List<AgentTool> pluginTools, ExternalPluginManager pluginManager,
             BrowserHostRegistry browsers, boolean browserVision, AutomationStore automations,
             String configFingerprint, BackgroundProcessManager backgroundProcesses, Model compactionModel,
-            Path globalSkills) {
+            Path globalSkills, String presetName, String presetInstructions) {
         boolean matchesConfiguration(String fingerprint) {
             return configFingerprint.equals(fingerprint);
         }
@@ -70,6 +70,20 @@ public final class ConversationRuntime implements AutoCloseable {
 
         public Request {
             if (configFingerprint == null || configFingerprint.isBlank()) configFingerprint = "";
+            if (presetName == null) presetName = "";
+            if (presetInstructions == null) presetInstructions = "";
+        }
+
+        public Request(
+                Path workspace, Path project, RuntimeContext context, Msg message, String task,
+                Model model, Model auxiliary, boolean autoMemory, String permission,
+                List<AgentTool> pluginTools, ExternalPluginManager pluginManager,
+                BrowserHostRegistry browsers, boolean browserVision, AutomationStore automations,
+                String configFingerprint, BackgroundProcessManager backgroundProcesses, Model compactionModel,
+                Path globalSkills) {
+            this(workspace, project, context, message, task, model, auxiliary, autoMemory, permission,
+                    pluginTools, pluginManager, browsers, browserVision, automations, configFingerprint,
+                    backgroundProcesses, compactionModel, globalSkills, "", "");
         }
 
         public Request(
@@ -80,7 +94,7 @@ public final class ConversationRuntime implements AutoCloseable {
                 String configFingerprint) {
             this(workspace, project, context, message, task, model, auxiliary, autoMemory, permission,
                     pluginTools, pluginManager, browsers, browserVision, automations, configFingerprint, null,
-                    autoMemory ? auxiliary : model, null);
+                    autoMemory ? auxiliary : model, null, "", "");
         }
 
         public Request(

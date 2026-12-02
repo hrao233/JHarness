@@ -13,7 +13,7 @@ const { readSettings, updateSettings, findProject, legacyProject, addProject,
   ensureDefaultWorkspace, defaultWorkspaceDirectory, subagentLimit } = require('../shared/settings-store.cjs');
 
 const ROOT = path.resolve(__dirname, '..', '..');
-const VERSION = '0.2.1';
+const VERSION = '0.2.2';
 const ID = /^[a-f0-9-]{36}$/;
 
 function usage() {

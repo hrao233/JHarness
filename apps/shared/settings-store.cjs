@@ -22,12 +22,133 @@ function subagentLimit(settings, project) {
   return Number.isFinite(configured) ? Math.max(1, Math.min(8, Math.trunc(configured))) : 4;
 }
 
-function appearance(settings) {
-  const { theme, language } = settings.appearance || {};
+const DARK_THEME_PRESETS = ['pure-black', 'charcoal', 'slate', 'warm-dark', 'custom'];
+const LIGHT_THEME_PRESETS = ['pure-white', 'soft-gray', 'warm-paper', 'custom'];
+const PRESET_PERMISSIONS = ['plan', 'ask', 'assist', 'create', 'full'];
+const EFFORT_VALUES = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+const BUILTIN_PRESETS = [
+  {
+    id: 'builtin:standard',
+    builtin: true,
+    name: '标准协作',
+    enName: 'Standard',
+    description: '日常编码与问答的平衡模式，由模型协助审查文件改动。',
+    enDescription: 'Balanced coding and Q&A with model-assisted file review.',
+    permission: 'assist',
+    durable: false,
+    modelId: '',
+    effort: '',
+    instructions: ''
+  },
+  {
+    id: 'builtin:plan',
+    builtin: true,
+    name: '只读规划',
+    enName: 'Read-only Plan',
+    description: '只读探索代码库并输出实施方案，不修改项目文件。',
+    enDescription: 'Explore the workspace read-only and propose a plan without editing files.',
+    permission: 'plan',
+    durable: false,
+    modelId: '',
+    effort: '',
+    instructions: ''
+  },
+  {
+    id: 'builtin:deep',
+    builtin: true,
+    name: '深度编码',
+    enName: 'Deep Coding',
+    description: '开启可续跑任务队列与高推理强度，适合多步骤复杂改动。',
+    enDescription: 'Resumable runs with high reasoning effort for multi-step changes.',
+    permission: 'assist',
+    durable: true,
+    modelId: '',
+    effort: 'high',
+    instructions: ''
+  }
+];
+
+function clampInt(value, min, max, fallback) {
+  const num = Number(value);
+  return Number.isFinite(num) ? Math.max(min, Math.min(max, Math.round(num))) : fallback;
+}
+
+function normalizePalette(input, presets, defaults) {
+  const source = input && typeof input === 'object' ? input : {};
   return {
-    theme: ['light', 'dark', 'system'].includes(theme) ? theme : 'light',
-    language: ['zh-CN', 'en'].includes(language) ? language : 'zh-CN'
+    preset: presets.includes(source.preset) ? source.preset : defaults.preset,
+    background: clampInt(source.background, 0, 100, defaults.background),
+    foreground: clampInt(source.foreground, 0, 100, defaults.foreground),
+    accent: clampInt(source.accent, 0, 360, defaults.accent)
   };
+}
+
+function normalizeFontFamily(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\r\n<>\\"]/g, '').trim().slice(0, 200);
+}
+
+function appearance(settings) {
+  const raw = settings?.appearance && typeof settings.appearance === 'object' ? settings.appearance : {};
+  return {
+    theme: ['light', 'dark', 'system'].includes(raw.theme) ? raw.theme : 'light',
+    language: ['zh-CN', 'en'].includes(raw.language) ? raw.language : 'zh-CN',
+    fontSize: clampInt(raw.fontSize, 12, 20, 14),
+    codeFontSize: clampInt(raw.codeFontSize, 10, 16, 13),
+    fontFamily: normalizeFontFamily(raw.fontFamily),
+    codeFontFamily: normalizeFontFamily(raw.codeFontFamily),
+    sendKey: ['enter', 'ctrl-enter'].includes(raw.sendKey) ? raw.sendKey : 'enter',
+    busyBehavior: ['steer', 'queue'].includes(raw.busyBehavior) ? raw.busyBehavior : 'steer',
+    linkTarget: ['browser', 'external'].includes(raw.linkTarget) ? raw.linkTarget : 'browser',
+    darkPalette: normalizePalette(raw.darkPalette, DARK_THEME_PRESETS, {
+      preset: 'pure-black', background: 0, foreground: 92, accent: 222
+    }),
+    lightPalette: normalizePalette(raw.lightPalette, LIGHT_THEME_PRESETS, {
+      preset: 'pure-white', background: 0, foreground: 86, accent: 222
+    })
+  };
+}
+
+function normalizePreset(item) {
+  if (!item || typeof item !== 'object') return null;
+  const id = typeof item.id === 'string' ? item.id.trim() : '';
+  const name = typeof item.name === 'string' ? item.name.trim().slice(0, 48) : '';
+  if (!id || !name || id.startsWith('builtin:')) return null;
+  return {
+    id,
+    builtin: false,
+    name,
+    description: typeof item.description === 'string' ? item.description.trim().slice(0, 200) : '',
+    permission: PRESET_PERMISSIONS.includes(item.permission) ? item.permission : 'assist',
+    durable: item.durable === true,
+    modelId: typeof item.modelId === 'string' ? item.modelId.trim() : '',
+    effort: EFFORT_VALUES.includes(item.effort) ? item.effort : '',
+    instructions: typeof item.instructions === 'string' ? item.instructions.trim().slice(0, 4000) : ''
+  };
+}
+
+function customPresets(settings) {
+  if (!Array.isArray(settings?.presets)) return [];
+  const seen = new Set();
+  const list = [];
+  for (const item of settings.presets) {
+    const normalized = normalizePreset(item);
+    if (normalized && !seen.has(normalized.id)) {
+      seen.add(normalized.id);
+      list.push(normalized);
+    }
+  }
+  return list;
+}
+
+function allPresets(settings) {
+  return [...BUILTIN_PRESETS, ...customPresets(settings)];
+}
+
+function defaultPresetId(settings) {
+  const configured = typeof settings?.defaultPresetId === 'string' ? settings.defaultPresetId : '';
+  return allPresets(settings).some(item => item.id === configured) ? configured : BUILTIN_PRESETS[0].id;
 }
 
 function readSettings(directory) {
@@ -139,5 +260,6 @@ function addProject(settings, directory, legacy) {
   return insertProject(settings, project);
 }
 
-module.exports = { appearance, subagentLimit, DEFAULT_WORKSPACE_DIRECTORY, DEFAULT_WORKSPACE_NAME, readSettings, updateSettings,
+module.exports = { appearance, subagentLimit, BUILTIN_PRESETS, customPresets, allPresets, defaultPresetId, normalizePreset,
+  DEFAULT_WORKSPACE_DIRECTORY, DEFAULT_WORKSPACE_NAME, readSettings, updateSettings,
   findProject, legacyProject, defaultWorkspaceDirectory, ensureDefaultWorkspace, insertProject, addProject };

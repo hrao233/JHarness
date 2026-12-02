@@ -1,7 +1,22 @@
-import React from 'react';
-import { FolderInput, Plus, Power, Puzzle, RefreshCw, Trash2 } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { ChevronDown, FileArchive, FolderInput, FolderOpen, Plus, Power, Puzzle, RefreshCw, Trash2 } from 'lucide-react';
 
 export default function PluginsPanel({ panel, close, project, copy, addPart, busy, result, error, setGlobalPlugins, pluginProject, externalPlugins, mcpServers, pluginBusy, skillNotice, importSkill, mcpForm, setMcpForm, installExternalPlugin, upgradeExternalPlugin, toggleExternalPlugin, uninstallExternalPlugin, saveMcpServer, mcpAction }) {
+  const [importMenuOpen, setImportMenuOpen] = useState(false);
+  const importMenuRef = useRef(null);
+  useEffect(() => {
+    if (!importMenuOpen) return undefined;
+    const dismiss = event => {
+      if (!importMenuRef.current?.contains(event.target)) setImportMenuOpen(false);
+    };
+    const onKey = event => { if (event.key === 'Escape') setImportMenuOpen(false); };
+    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [importMenuOpen]);
   return <>
     {panel === 'plugins' && <>
       <div className="review-head"><span>Skill、插件资源与已安装工具</span>
@@ -9,10 +24,23 @@ export default function PluginsPanel({ panel, close, project, copy, addPart, bus
           onClick={installExternalPlugin}><Plus size={15}/>{pluginProject ? "为当前项目安装" : "为所有项目安装"}</button>
       </div>
       <div className="settings-resources">
-        <button type="button" className="secondary" disabled={!!pluginBusy}
-          onClick={() => importSkill('zip')}><FolderInput size={15}/>导入技能 (ZIP)</button>
-        <button type="button" className="secondary" disabled={!!pluginBusy}
-          onClick={() => importSkill('folder')}><FolderInput size={15}/>导入技能 (文件夹)</button>
+        <div className="import-menu-anchor" ref={importMenuRef}>
+          <button type="button" className="secondary" disabled={!!pluginBusy}
+            aria-expanded={importMenuOpen} aria-haspopup="menu"
+            onClick={() => setImportMenuOpen(open => !open)}>
+            <FolderInput size={15}/>导入技能<ChevronDown size={13}/>
+          </button>
+          {importMenuOpen && <div className="settings-dropdown-menu align-left" role="menu">
+            <button type="button" role="menuitem" className="menu-row"
+              onClick={() => { setImportMenuOpen(false); void importSkill('zip'); }}>
+              <FileArchive size={15}/><span>从 ZIP 压缩包导入</span>
+            </button>
+            <button type="button" role="menuitem" className="menu-row"
+              onClick={() => { setImportMenuOpen(false); void importSkill('folder'); }}>
+              <FolderOpen size={15}/><span>从技能文件夹导入</span>
+            </button>
+          </div>}
+        </div>
       </div>
       {skillNotice && <p className="success-text" role="status">{skillNotice}</p>}
       <div className="nav-list plugin-list">

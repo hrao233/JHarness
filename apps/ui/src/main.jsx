@@ -1,11 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Globe, ChevronDown, ChevronRight, CircleHelp, FolderOpen, FolderPlus, House, MessageSquare, Plus, X, PanelLeft, PanelRight, Settings, SquarePen, Terminal, FileText } from 'lucide-react';
 import { ApprovalCard, Composer, InterruptedApprovals, TaskRecovery } from './Composer.jsx';
 import { Conversation, applyReviewEvent, applySubagentEvent, clearInterruptedDrafts, markSubagentStopped } from './Conversation.jsx';
 import { Navigation, NavigationPanel, inspectorTools } from './Navigation.jsx';
 import { MemoryPanel } from './MemoryPanel.jsx';
-import { SettingsDialog } from './SettingsDialog.jsx';
+import { DEFAULT_APPEARANCE, applyAppearanceToDocument } from './theme.js';
+const SettingsDialog = lazy(() => import('./SettingsDialog.jsx'));
 import { translator } from './locale.js';
 import { ErrorBoundary } from './ErrorBoundary.jsx';
 import { TokenUsage, addTokenUsage } from './TokenUsage.jsx';
@@ -37,8 +38,8 @@ async function loadProjectFiles(projectId) {
   catch { return []; }
 }
 
-const empty = { projects: [], models: [] };
-const defaultAppearance = { theme: 'light', language: 'zh-CN' };
+const empty = { projects: [], models: [], presets: [], defaultPresetId: 'builtin:standard' };
+const defaultAppearance = DEFAULT_APPEARANCE;
 const errText = error => String(error.message || error).replace(/^Error invoking remote method '[^']+': Error: /, '');
 const suggestions = [
   ['梳理项目结构', '读一下 README，解释这个项目的结构。'],
@@ -74,6 +75,7 @@ function App() {
   const permissionChoice = useRef(null);
   const [perm, setPerm] = useState('assist');
   const [durable, setDurable] = useState(false);
+  const [presetId, setPresetId] = useState('');
   const [effort, setEffort] = useState('');
   const [fast, setFast] = useState(false);
   const [modelId, setModelId] = useState('');
@@ -91,12 +93,17 @@ function App() {
   const usageRequest = useRef(0);
   const [notice, setNotice] = useState('');
   const [showSettings, setShowSettings] = useState(null);
-  const appearance = data.appearance || defaultAppearance;
+  const appearance = { ...defaultAppearance, ...(data.appearance || {}) };
+  const presets = Array.isArray(data.presets) ? data.presets : [];
+  const defaultPresetId = data.defaultPresetId || 'builtin:standard';
   const t = translator(appearance.language);
   useEffect(() => {
-    document.documentElement.dataset.theme = appearance.theme;
-    document.documentElement.lang = appearance.language;
-  }, [appearance.theme, appearance.language]);
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const apply = () => applyAppearanceToDocument(appearance, Boolean(media?.matches));
+    apply();
+    media?.addEventListener?.('change', apply);
+    return () => media?.removeEventListener?.('change', apply);
+  }, [appearance]);
   const [showSidebar, setShowSidebar] = useState(() => localStorage.getItem('sidebarVisible') !== 'false');
   const [sidebarWidth, setSidebarWidth] = useState(() =>
     Math.min(420, Math.max(264, Number(localStorage.getItem('sidebarWidth')) || 272)));
@@ -239,7 +246,21 @@ function App() {
       void loadTask(target);
   }, []);
 
-  async function select(p, s) {
+  function applyPresetChoice(preset) {
+    if (!preset) return;
+    setPresetId(preset.id);
+    if (preset.permission) setPerm(preset.permission);
+    setDurable(preset.durable === true);
+    if (preset.modelId && data.models.some(item => item.id === preset.modelId)) {
+      setModelId(preset.modelId);
+    } else if (!preset.modelId) {
+      setModelId('');
+    }
+    setEffort(preset.effort || '');
+    setFast(false);
+  }
+
+  async function select(p, s, stateSnapshot) {
     if (selection.current?.project === p.id && selection.current?.session === s?.id) return;
     setPanel(null);
     setParts([]);
@@ -249,16 +270,30 @@ function App() {
     selection.current = next;
     setSelected(next);
     setUsage(null);
-    setModelId(s?.modelId || '');
-    setEffort(s?.effort || '');
-    setFast(s?.fast === true);
     permissionChoice.current = null;
-    if (s?.permission === 'durable') {
-      setPerm('ask');
-      setDurable(true);
+    const presetSource = stateSnapshot || data;
+    const isFreshSession = !s || (!s.updatedAt && !s.permission && !s.presetId);
+    if (isFreshSession) {
+      const defId = presetSource.defaultPresetId || 'builtin:standard';
+      const defPreset = (presetSource.presets || []).find(item => item.id === defId);
+      setPresetId(defPreset?.id || '');
+      setPerm(defPreset?.permission || 'assist');
+      setDurable(defPreset?.durable === true);
+      setModelId(defPreset?.modelId && (presetSource.models || []).some(m => m.id === defPreset.modelId) ? defPreset.modelId : '');
+      setEffort(defPreset?.effort || '');
+      setFast(false);
     } else {
-      setPerm(s?.permission || 'assist');
-      setDurable(s?.durable === true);
+      setPresetId(s?.presetId || '');
+      setModelId(s?.modelId || '');
+      setEffort(s?.effort || '');
+      setFast(s?.fast === true);
+      if (s?.permission === 'durable') {
+        setPerm('ask');
+        setDurable(true);
+      } else {
+        setPerm(s?.permission || 'assist');
+        setDurable(s?.durable === true);
+      }
     }
     setCollapsed(previous => ({ ...previous, [p.id]: false }));
     setItems([]);
@@ -305,7 +340,7 @@ function App() {
   useEffect(() => {
     refresh().then(state => {
       const target = initialProject(state);
-      if (target) void select(target.project, target.session);
+      if (target) void select(target.project, target.session, state);
     }).catch(error => setNotice(errText(error)));
     api.bookmarks().then(setBookmarks).catch(error => setNotice(errText(error)));
     return api.onEvent(message => {
@@ -438,9 +473,9 @@ function App() {
     try {
       const p = await api.openProject();
       if (!p) return;
-      await refresh();
+      const state = await refresh();
       setSessionView('project');
-      await select(p, p.sessions[0]);
+      await select(p, p.sessions[0], state);
     } catch (error) { setNotice(errText(error)); }
   }
 
@@ -463,9 +498,9 @@ function App() {
       }
       const preferred = origin?.project === p.id ? origin.session : undefined;
       const blank = await api.newSession(p.id, preferred);
-      await refresh();
+      const state = await refresh();
       if (openingSession.current !== request || selection.current !== origin || running.current) return;
-      await select(p, blank);
+      await select(p, blank, state);
       setFocusSession(blank.id);
     } catch (error) {
       if (openingSession.current === request) setNotice(errText(error));
@@ -584,6 +619,12 @@ function App() {
   }
 
   async function openBrowserLink(url) {
+    if (appearance.linkTarget === 'external' && typeof api.openExternalUrl === 'function') {
+      setNotice('');
+      try { await api.openExternalUrl(url); }
+      catch (error) { setNotice(errText(error)); }
+      return;
+    }
     if (!project) return;
     setNotice('');
     try {
@@ -649,7 +690,7 @@ function App() {
       const labels = parts.map(part => part.label);
       const display = text + (labels.length ? '\n\n' + labels.join(' · ') : '');
       setItems(previous => [...previous, { id, role: 'user', text: display, runId: id }]);
-      await api.chat(project.id, target.id, text, id, { modelId, effort: effectiveEffort, fast: effectiveFast, permission: perm, durable, parts });
+      await api.chat(project.id, target.id, text, id, { modelId, effort: effectiveEffort, fast: effectiveFast, permission: perm, durable, parts, presetId });
     } catch (error) {
       if (running.current?.id === id) {
         running.current = null;
@@ -686,7 +727,7 @@ function App() {
     setNotice('');
     try {
       if (!await api.queueTask(project.id, target.session, text, id,
-        { modelId, effort: effectiveEffort, fast: effectiveFast, permission: perm })) {
+        { modelId, effort: effectiveEffort, fast: effectiveFast, permission: perm, presetId })) {
         throw new Error('无法添加排队任务。');
       }
       setItems(previous => [...previous, { id, role: 'user', text, runId: id, queued: true }]);
@@ -779,7 +820,7 @@ function App() {
     setRun(id);
     setNotice('');
     try {
-      const options = { modelId, effort: effectiveEffort, fast: effectiveFast, permission };
+      const options = { modelId, effort: effectiveEffort, fast: effectiveFast, permission, presetId };
       const result = pending.uncertain
         ? await api.reconcileTask(target.project, target.session, pending.turnId, id, answers, outcomes, options)
         : await api.resumeTask(target.project, target.session, pending.turnId, id, answers, options);
@@ -831,9 +872,40 @@ function App() {
   function toggleSidebar() { setShowSidebar(value => !value); }
 
   useEffect(() => {
+    function stepFontSize(nextSize) {
+      const clamped = Math.max(12, Math.min(20, nextSize));
+      if (clamped === appearance.fontSize) return;
+      const next = { ...appearance, fontSize: clamped };
+      setData(state => ({ ...state, appearance: next }));
+      api.setAppearance(next).then(saved => setData(state => ({ ...state, appearance: saved }))).catch(() => {});
+    }
     function shortcut(event) {
       if (!event.ctrlKey || event.shiftKey || event.altKey || event.metaKey || event.isComposing
-          || event.repeat || document.querySelector('dialog:modal')) return;
+          || event.repeat) return;
+      if (event.code === 'Comma') {
+        const modal = document.querySelector('dialog:modal');
+        if (!modal || modal.classList.contains('settings-dialog')) {
+          event.preventDefault();
+          setShowSettings(current => current ? null : 'general');
+        }
+        return;
+      }
+      if (event.code === 'Equal' || event.code === 'NumpadAdd') {
+        event.preventDefault();
+        stepFontSize((appearance.fontSize || 14) + 1);
+        return;
+      }
+      if (event.code === 'Minus' || event.code === 'NumpadSubtract') {
+        event.preventDefault();
+        stepFontSize((appearance.fontSize || 14) - 1);
+        return;
+      }
+      if (event.code === 'Digit0' || event.code === 'Numpad0') {
+        event.preventDefault();
+        stepFontSize(14);
+        return;
+      }
+      if (document.querySelector('dialog:modal')) return;
       if (event.code === 'KeyB') toggleSidebar();
       else if (event.code === 'KeyN' && !running.current) void newSession(project);
       else if (event.code === 'KeyO' && !running.current) void openProject();
@@ -851,7 +923,7 @@ function App() {
       window.removeEventListener('dragover', preventFileNav);
       window.removeEventListener('drop', preventFileNav);
     };
-  }, [project]);
+  }, [project, appearance]);
 
   const sidebarToggle = <button className="shell-icon" onClick={toggleSidebar}
     aria-expanded={showSidebar} aria-controls="project-sidebar" aria-keyshortcuts="Control+B"
@@ -974,7 +1046,6 @@ function App() {
         {project && <InterruptedApprovals key={project.id} projectId={project.id} api={api} errorText={errText}/>}
         {notice && <div className="notice" role="alert"><CircleHelp size={16}/>{notice}
           <button aria-label={t('关闭提示', "Dismiss notice")} onClick={() => setNotice('')}><X size={15}/></button></div>}
-        <TokenUsage usage={usage?.target === selected ? usage : null} t={t}/>
         <Composer t={t} draft={draft} setDraft={setDraft} project={project} loading={loading}
           sendBlocked={!!rerunning || !!task || taskPending || !!taskError} run={run} send={send} stop={stop}
           canSteer={!!run && !starting} queueTask={durable ? queueTask : null} changingPermission={starting}
@@ -984,7 +1055,10 @@ function App() {
           addPart={part => appendParts([part])}
           permission={perm} setPermission={changePermission} durable={durable} setDurable={setDurable} models={data.models} modelId={modelId} model={model}
           defaultModelId={data.defaultModelId} effort={effectiveEffort} setEffort={setEffort} fast={effectiveFast} setFast={setFast}
+          sendKey={appearance.sendKey} busyBehavior={appearance.busyBehavior}
+          presets={presets} presetId={presetId} selectPreset={applyPresetChoice} openPresetSettings={() => setShowSettings('presets')}
           selectModel={id => { setModelId(id); setEffort(''); setFast(false); }} settings={() => setShowSettings('models')}/>
+        <TokenUsage usage={usage?.target === selected ? usage : null} t={t}/>
       </div></div>
     </main>
     {panel === 'memory' && project && <MemoryPanel project={project} busy={!!run} errorText={errText}
@@ -998,16 +1072,18 @@ function App() {
       copy={copy} addPart={part => appendParts([part])} busy={!!run} api={api} errorText={errText}
       onPartsChanged={() => { setAvailableParts(null); void loadParts(); }}
       onWorktreesChanged={worktreesChanged} openWorktree={target => select(target, target.sessions[0])}/>}
-    {showSettings && <SettingsDialog api={api} t={t} errorText={errText} initialTab={showSettings}
+    {showSettings && <Suspense fallback={null}><SettingsDialog api={api} t={t} errorText={errText} initialTab={showSettings}
       appearance={appearance} onAppearance={next => setData(state => ({ ...state, appearance: next }))}
       onSkillsChanged={() => { setAvailableParts(null); void loadParts(); }}
-      limit={data.subagentLimit || 4} onLimit={state => setData(state)} models={data.models} defaultModelId={data.defaultModelId} auxModelId={data.auxModelId} selectedId={model?.id}
+      limit={data.subagentLimit || 4} onLimit={state => setData(state)} onState={state => setData(state)}
+      models={data.models} defaultModelId={data.defaultModelId} auxModelId={data.auxModelId} selectedId={model?.id}
+      presets={presets} defaultPresetId={defaultPresetId}
       close={() => setShowSettings(null)} onSave={({ savedModelId, ...state }) => {
         setData(state);
         setModelId(savedModelId);
         setEffort('');
         setFast(false);
-      }}/>}
+      }}/></Suspense>}
   </div>;
 }
 

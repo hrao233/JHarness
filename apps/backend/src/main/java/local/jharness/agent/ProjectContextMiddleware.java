@@ -53,11 +53,21 @@ final class ProjectContextMiddleware implements HarnessRuntimeMiddleware {
     private final Path project;
     private final Path workspace;
     private final String permission;
+    private final String presetName;
+    private final String presetInstructions;
 
     ProjectContextMiddleware(Path project, Path workspace, String permission) throws IOException {
+        this(project, workspace, permission, "", "");
+    }
+
+    ProjectContextMiddleware(
+            Path project, Path workspace, String permission, String presetName, String presetInstructions)
+            throws IOException {
         this.project = project.toRealPath();
         this.workspace = workspace.toRealPath();
         this.permission = permission == null ? "" : permission;
+        this.presetName = presetName == null ? "" : presetName.trim();
+        this.presetInstructions = presetInstructions == null ? "" : presetInstructions.trim();
     }
 
     @Override
@@ -70,6 +80,10 @@ final class ProjectContextMiddleware implements HarnessRuntimeMiddleware {
         return Mono.fromCallable(() -> {
             RuntimeContext rc = ctx != null ? ctx : RuntimeContext.empty();
             var items = new ArrayList<ContextItem>();
+            if (!presetInstructions.isEmpty()) {
+                String source = presetName.isEmpty() ? "preset:custom" : "preset:" + presetName;
+                items.add(ContextItem.instruction("preset_instructions", source, presetInstructions));
+            }
             String claudeRules = readClaudeMdFallback();
             if (!claudeRules.isEmpty()) {
                 items.add(ContextItem.instruction("project_rules", "project:CLAUDE.md", claudeRules));

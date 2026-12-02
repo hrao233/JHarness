@@ -2,7 +2,7 @@ import React, { useEffect, useId, useRef, useState } from 'react';
 import { chinese } from './locale.js';
 import { findMention, rankMentions } from './composer-mentions.js';
 import { ArrowUp, Check, ChevronDown, ChevronRight, Compass, FileText, FolderOpen, Hand, History, Image, ListPlus, Paperclip, Plus,
-  TriangleAlert, Puzzle, ShieldAlert, ShieldCheck, Square, X, Zap } from 'lucide-react';
+  Sparkles, TriangleAlert, Puzzle, ShieldAlert, ShieldCheck, Square, X, Zap } from 'lucide-react';
 
 const permissionOptions = [
   { id: 'plan', label: ['规划模式', 'Plan'], description: ['只读探索代码库并输出实施方案（PLAN.md），不修改项目文件', 'Explore the project and propose a plan without editing files.'], Icon: Compass },
@@ -21,9 +21,11 @@ const partIcons = { file: FileText, folder: FolderOpen, image: Image, skill: Fil
 export function Composer({ t = chinese, draft, setDraft, project, loading, sendBlocked, run, send, stop, parts, remove, attach,
     pasteImage, dropFiles, loadProjectFiles, loadMentionResources,
     availableParts, loadParts, addPart, permission, setPermission, durable, setDurable, models, modelId, model,
-    defaultModelId, effort, setEffort, fast, setFast, selectModel, settings, canSteer, queueTask, changingPermission }) {
+    defaultModelId, effort, setEffort, fast, setFast, selectModel, settings, canSteer, queueTask, changingPermission,
+    sendKey = 'enter', busyBehavior = 'steer', presets = [], presetId = '', selectPreset, openPresetSettings }) {
   const [menu, setMenu] = useState(null);
   const [confirmFullAccess, setConfirmFullAccess] = useState(false);
+  const [pendingPreset, setPendingPreset] = useState(null);
   const [mention, setMention] = useState(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionResources, setMentionResources] = useState(null);
@@ -195,17 +197,38 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
   function choosePermission(id) {
     setMenu(null);
     if (id === 'full' && permission !== 'full') {
+      setPendingPreset(null);
       setConfirmFullAccess(true);
     } else {
       setPermission(id);
     }
   }
 
+  function choosePreset(preset) {
+    setMenu(null);
+    if (!selectPreset) return;
+    if (preset.permission === 'full' && permission !== 'full') {
+      setPendingPreset(preset);
+      setConfirmFullAccess(true);
+    } else {
+      selectPreset(preset);
+    }
+  }
+
   function finishFullAccess(confirmed) {
-    if (confirmed) setPermission('full');
+    if (confirmed) {
+      if (pendingPreset && selectPreset) selectPreset(pendingPreset);
+      else setPermission('full');
+    }
+    setPendingPreset(null);
     setConfirmFullAccess(false);
     permissionButton.current?.focus();
   }
+
+  const activePreset = presets.find(item => item.id === presetId);
+  const presetLabel = activePreset
+    ? (activePreset.builtin && activePreset.enName ? t(activePreset.name, activePreset.enName) : activePreset.name)
+    : t('预设', 'Preset');
 
   function canAcceptDrop(event) {
     return Boolean(project && !run && !loading && dropFiles && event.dataTransfer?.types?.includes('Files'));
@@ -313,10 +336,18 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
             return;
           }
         }
-        if (event.key === 'Enter' && !event.shiftKey) {
+        const triggerSend = sendKey === 'ctrl-enter'
+          ? (event.key === 'Enter' && (event.ctrlKey || event.metaKey))
+          : (event.key === 'Enter' && !event.shiftKey);
+        if (triggerSend) {
           setMenu(null);
           setMention(null);
-          void send(event);
+          if (run && busyBehavior === 'queue' && queueTask && draft.trim() && !parts.length) {
+            event.preventDefault();
+            void queueTask();
+          } else {
+            void send(event);
+          }
         }
       }}/>
     <div className="compose-actions">
@@ -359,6 +390,29 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
               </button>)}
           </div>}
         </div>
+        {!!presets.length && selectPreset && <div className="menu-anchor">
+          <button type="button" className="compose-button preset-button"
+            title={t('切换预设模式', 'Switch preset')} aria-expanded={menu === 'presets'}
+            disabled={!project || !!run} onClick={() => toggle('presets')}>
+            <Sparkles size={15}/><span>{presetLabel}</span>
+          </button>
+          {menu === 'presets' && <div className="popover preset-menu" aria-label={t('选择预设', 'Choose preset')}>
+            <div className="menu-label">{t('预设模式', 'Presets')}</div>
+            {presets.map(preset => {
+              const label = preset.builtin && preset.enName ? t(preset.name, preset.enName) : preset.name;
+              const desc = preset.builtin && preset.enDescription ? t(preset.description, preset.enDescription) : preset.description;
+              return <button type="button" className="menu-row" key={preset.id}
+                aria-pressed={preset.id === presetId} onClick={() => choosePreset(preset)}>
+                <Sparkles size={16}/><span className="menu-copy">{label}{desc && <small>{desc}</small>}</span>
+                {preset.id === presetId && <Check size={17}/>}
+              </button>;
+            })}
+            {openPresetSettings && <button type="button" className="menu-row"
+              onClick={() => { setMenu(null); openPresetSettings(); }}>
+              <Plus size={16}/>{t('管理预设', 'Manage presets')}
+            </button>}
+          </div>}
+        </div>}
         {setDurable && <button type="button" className="compose-button durable-button"
           title={durable ? t('可续跑已开启：支持排队后续任务，中断或挂起后可无缝继续（可与任意审批模式组合）', "Resumable runs are on. You can queue follow-ups and resume interrupted tasks.") : t('开启可续跑：支持排队后续任务与断电续跑，可与任意审批模式同时开启', "Enable task queues and recovery after interruption.")}
           aria-label={t('可续跑模式', "Resumable mode")} aria-pressed={!!durable} disabled={!project || !!run}

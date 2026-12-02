@@ -1,12 +1,29 @@
 const { prepareSkillImport, applySkillImport } = require('./skill-importer.cjs');
 
 function registerIpcSettings({ handleMain, getWin, call, publicSettings, changeSettings, randomUUID, dialog, app,
-    createMcpActions, modelInput, resolveEffort, safeStorage, subagentLimit, appearance, userWorkspace, projectParts, path, shell, mkdirSync }) {
+    createMcpActions, modelInput, resolveEffort, safeStorage, subagentLimit, appearance,
+    allPresets, defaultPresetId, normalizePreset, userWorkspace, projectParts, path, shell, mkdirSync }) {
   handleMain('jh:set-appearance', (_, input) => {
-    const next = appearance({ appearance: input });
-    if (next.theme !== input?.theme || next.language !== input?.language) throw new Error('主题或语言选项无效。');
-    changeSettings(state => { state.appearance = next; });
-    return next;
+    if (!input || typeof input !== 'object') throw new Error('外观设置无效。');
+    if (input.theme !== undefined && !['light', 'dark', 'system'].includes(input.theme)) {
+      throw new Error('主题选项无效。');
+    }
+    if (input.language !== undefined && !['zh-CN', 'en'].includes(input.language)) {
+      throw new Error('语言选项无效。');
+    }
+    return changeSettings(state => {
+      const merged = { ...(state.appearance || {}), ...input };
+      const next = appearance({ appearance: merged });
+      state.appearance = next;
+      return next;
+    });
+  });
+  handleMain('jh:open-external-url', async (_, rawUrl) => {
+    let parsed;
+    try { parsed = new URL(String(rawUrl || '')); } catch { throw new Error('无效的链接地址。'); }
+    if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('仅支持打开 HTTP 或 HTTPS 链接。');
+    await shell.openExternal(parsed.toString());
+    return true;
   });
   handleMain('jh:open-global-resources', async (_, kind) => {
     if (kind !== 'skills' && kind !== 'plugins') throw new Error('无效的资源类型。');
@@ -126,6 +143,81 @@ function registerIpcSettings({ handleMain, getWin, call, publicSettings, changeS
       return id;
     });
     return { ...publicSettings(), savedModelId };
+  });
+  handleMain('jh:set-default-model', (_, modelId) => {
+    changeSettings(state => {
+      if (!state.models.some(item => item.id === modelId)) throw new Error('找不到所选模型。');
+      state.defaultModelId = modelId;
+    });
+    return publicSettings();
+  });
+  handleMain('jh:set-aux-model', (_, auxModelId) => {
+    changeSettings(state => {
+      if (auxModelId && !state.models.some(item => item.id === auxModelId)) {
+        throw new Error('请选择已保存的辅助模型。');
+      }
+      state.auxModelId = auxModelId || '';
+    });
+    return publicSettings();
+  });
+  handleMain('jh:delete-model', (_, modelId) => {
+    changeSettings(state => {
+      const index = state.models.findIndex(item => item.id === modelId);
+      if (index < 0) throw new Error('找不到要删除的模型。');
+      state.models.splice(index, 1);
+      if (state.defaultModelId === modelId) state.defaultModelId = state.models[0]?.id || '';
+      if (state.auxModelId === modelId) state.auxModelId = '';
+      if (Array.isArray(state.presets)) {
+        for (const preset of state.presets) {
+          if (preset?.modelId === modelId) preset.modelId = '';
+        }
+      }
+    });
+    return publicSettings();
+  });
+  handleMain('jh:save-preset', (_, input) => {
+    if (!input || typeof input !== 'object') throw new Error('预设配置无效。');
+    const name = typeof input.name === 'string' ? input.name.trim() : '';
+    if (!name) throw new Error('请输入预设名称。');
+    const savedPresetId = changeSettings(state => {
+      if (!Array.isArray(state.presets)) state.presets = [];
+      const existingId = typeof input.id === 'string' ? input.id.trim() : '';
+      if (existingId.startsWith('builtin:')) throw new Error('内置预设不可直接编辑，请复制为自定义预设。');
+      const index = existingId ? state.presets.findIndex(item => item?.id === existingId) : -1;
+      const id = index < 0 ? randomUUID() : existingId;
+      const modelId = typeof input.modelId === 'string' ? input.modelId.trim() : '';
+      if (modelId && !state.models.some(item => item.id === modelId)) {
+        throw new Error('预设所选模型不存在。');
+      }
+      const preset = normalizePreset({ ...input, id, name, modelId });
+      if (!preset) throw new Error('预设配置无效。');
+      if (index < 0) state.presets.push(preset);
+      else state.presets[index] = preset;
+      if (input.makeDefault === true) state.defaultPresetId = id;
+      return id;
+    });
+    return { ...publicSettings(), savedPresetId };
+  });
+  handleMain('jh:delete-preset', (_, presetId) => {
+    if (typeof presetId !== 'string' || !presetId || presetId.startsWith('builtin:')) {
+      throw new Error('内置预设不可删除。');
+    }
+    changeSettings(state => {
+      if (!Array.isArray(state.presets)) return;
+      const index = state.presets.findIndex(item => item?.id === presetId);
+      if (index < 0) throw new Error('找不到要删除的预设。');
+      state.presets.splice(index, 1);
+      if (state.defaultPresetId === presetId) state.defaultPresetId = defaultPresetId(state);
+    });
+    return publicSettings();
+  });
+  handleMain('jh:set-default-preset', (_, presetId) => {
+    changeSettings(state => {
+      const list = allPresets(state);
+      if (!list.some(item => item.id === presetId)) throw new Error('找不到所选预设。');
+      state.defaultPresetId = presetId;
+    });
+    return publicSettings();
   });
 }
 module.exports = { registerIpcSettings };

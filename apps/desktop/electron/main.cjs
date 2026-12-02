@@ -11,7 +11,8 @@ const { createManager } = require('./worktree-manager.cjs');
 const maintenance = require('./data-maintenance.cjs');
 const { createStore: createAutomationStore } = require('./automation-store.cjs');
 const { readSettings, updateSettings, findProject, legacyProject, addProject,
-  ensureDefaultWorkspace, insertProject, subagentLimit, appearance } = require(
+  ensureDefaultWorkspace, insertProject, subagentLimit, appearance,
+  allPresets, defaultPresetId, normalizePreset } = require(
   app.isPackaged ? '../shared/settings-store.cjs' : '../../shared/settings-store.cjs');
 const git = promisify(execFile);
 const { resourceLayout, initializeResources } = require(
@@ -108,7 +109,8 @@ function publicSettings() {
     hasKey: Boolean(encryptedKey)
   }));
   return { projects: state.projects, models, defaultModelId: state.defaultModelId, auxModelId: state.auxModelId || '',
-    subagentLimit: subagentLimit(state), appearance: appearance(state) };
+    subagentLimit: subagentLimit(state), appearance: appearance(state),
+    presets: allPresets(state), defaultPresetId: defaultPresetId(state) };
 }
 
 function migrateBookmarks() {
@@ -214,13 +216,13 @@ function register() {
     syncAutomationSessions, launchAutomationRun, findProject, addProject, legacyProject, subagentLimit,
     getDataDirectory: () => dataDirectory, openBlankSession, existsSync, writeFileSync, importAttachment,
     projectParts, label, attachments, createMcpActions, modelInput, resolveEffort, safeStorage,
-    appearance, userWorkspace, mkdirSync };
+    appearance, allPresets, defaultPresetId, normalizePreset, userWorkspace, mkdirSync };
   require('./ipc-browser.cjs').registerIpcBrowser(ipcContext);
   require('./ipc-workspace.cjs').registerIpcWorkspace(ipcContext);
   require('./ipc-project.cjs').registerIpcProject(ipcContext);
   require('./ipc-settings.cjs').registerIpcSettings(ipcContext);
   require('./ipc-conversation.cjs').registerConversationIpc({ handleMain, call, context, settings,
-    conversationModel, activeRuns, changeSession, taskSessions, attachments, projectParts, label, subagentLimit });
+    conversationModel, activeRuns, changeSession, taskSessions, attachments, projectParts, label, subagentLimit, allPresets });
 }
 
 app.setName('JHarness');

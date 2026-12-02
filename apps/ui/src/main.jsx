@@ -7,6 +7,7 @@ import { Navigation, NavigationPanel, inspectorTools } from './Navigation.jsx';
 import { MemoryPanel } from './MemoryPanel.jsx';
 import { SettingsDialog } from './SettingsDialog.jsx';
 import { translator } from './locale.js';
+import { ErrorBoundary } from './ErrorBoundary.jsx';
 import './style.css';
 
 const api = window.jharness;
@@ -987,4 +988,4 @@ function App() {
   </div>;
 }
 
-createRoot(document.getElementById('root')).render(<App/>);
+createRoot(document.getElementById('root')).render(<ErrorBoundary><App/></ErrorBoundary>);

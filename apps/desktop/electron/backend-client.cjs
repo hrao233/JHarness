@@ -71,10 +71,11 @@ async function call(method, params = {}) {
   if (!backend?.stdin.writable) return Promise.reject(new Error('Java 后端未运行。'));
   const id = randomUUID();
   return new Promise((resolve, reject) => {
+    // Commands can run for 600s; leave another minute for process/output cleanup and evidence writes.
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(new Error('Java 后端响应超时。'));
-    }, method === 'rerunCommand' ? 150000 : method === 'generateCommitMessage' ? 40000 : 35000);
+    }, method === 'rerunCommand' ? 660000 : method === 'generateCommitMessage' ? 40000 : 35000);
     pending.set(id, { resolve, reject, timer });
     backend.stdin.write(JSON.stringify({ id, method, params }) + '\n');
   });

@@ -12,6 +12,10 @@
   background:var(--canvas);
 }
 :root[data-theme="dark"] { color-scheme:dark }
+.render-error { display:block; max-width:640px; margin:15vh auto; padding:28px; overflow-wrap:anywhere }
+.render-error h1 { font-size:22px }
+.render-error p { color:var(--muted) }
+.render-error > div { display:flex; flex-wrap:wrap; gap:12px; margin-top:20px }
 :root[data-theme="system"] { color-scheme:light dark }
 *{box-sizing:border-box}
 body{margin:0;overflow:hidden}

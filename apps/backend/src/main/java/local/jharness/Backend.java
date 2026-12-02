@@ -122,6 +122,7 @@ public final class Backend {
     void run(InputStream input) throws IOException {
         var workers = Executors.newFixedThreadPool(4);
         var stops = Executors.newSingleThreadExecutor();
+        var controls = Executors.newSingleThreadExecutor();
         var commitWorkers = new ThreadPoolExecutor(0, 4, 30, TimeUnit.SECONDS, new SynchronousQueue<>());
         var requests = json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
         try (var reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
@@ -144,6 +145,8 @@ public final class Backend {
                 try {
                     switch (request.path("method").asText()) {
                         case "stop" -> stops.execute(() -> handle(request));
+                        // Approval and live-turn controls must bypass blocking search/test/rerun requests.
+                        case "approve", "steer", "changePermission" -> controls.execute(() -> handle(request));
                         case "generateCommitMessage" -> commitWorkers.execute(() -> handle(request));
                         default -> workers.execute(() -> handle(request));
                     }
@@ -157,6 +160,7 @@ public final class Backend {
         } finally {
             closeResources();
             stops.shutdownNow();
+            controls.shutdownNow();
             workers.shutdownNow();
             commitWorkers.shutdownNow();
         }

@@ -129,9 +129,10 @@ class BackendAndDurableConcurrencyTest {
                                         .build());
                     }
                     if (hasLongPrompt && longDispatched.compareAndSet(0, 1)) {
+                        // Publish the PID only after Set-Content releases its Windows file handle.
                         String script =
                                 "$p = Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -Command Start-Sleep 30' -PassThru; "
-                                        + "Set-Content child.pid $p.Id; Wait-Process -Id $p.Id";
+                                        + "Set-Content child.pid.tmp $p.Id; Move-Item child.pid.tmp child.pid; Wait-Process -Id $p.Id";
                         return Flux.just(
                                 ChatResponse.builder()
                                         .content(List.of(new ToolUseBlock(

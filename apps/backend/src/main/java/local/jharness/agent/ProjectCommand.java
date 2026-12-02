@@ -124,8 +124,9 @@ public final class ProjectCommand {
                             false, false, List.of(),
                             ToolResultBlock.error("任务已停止，命令未执行。"));
                 }
-                String shell = Path.of(System.getenv("SystemRoot"), "System32", "WindowsPowerShell",
-                        "v1.0", "powershell.exe").toString();
+                String systemRoot = System.getenv("SystemRoot");
+                String shell = systemRoot == null || systemRoot.isBlank() ? "powershell.exe"
+                        : Path.of(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe").toString();
                 String script = "$ProgressPreference = 'SilentlyContinue'\n"
                         + "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
                         + "$global:LASTEXITCODE = 0\n"

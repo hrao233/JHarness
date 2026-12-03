@@ -270,7 +270,7 @@ test('Windows ACP uses the official install directory and system proxy before a 
     } finally { close(); }
   });
 
-test('jh:antigravity-models previews model-specific thinking levels without mutating saved sessions', async () => {
+test('jh:antigravity-models scans all models once, caches results, and refreshes only when requested', async () => {
   const handlers = new Map();
   const session = {
     id: 'chat',
@@ -280,12 +280,15 @@ test('jh:antigravity-models previews model-specific thinking levels without muta
     antigravityThinkingLevel: 'medium'
   };
   const methods = [];
+  const configuredValues = [];
+  let launches = 0;
   const antigravityChats = createAntigravityChats({
     call: async () => [],
     changeSession: (_, __, update) => update(session),
     locate: () => 'agy',
     emit: () => {},
     launch: () => {
+      launches += 1;
       const { child, result } = fixture(request => {
         methods.push(request.method);
         const allModels = [
@@ -306,13 +309,17 @@ test('jh:antigravity-models previews model-specific thinking levels without muta
         } else if (request.method === 'session/new') {
           result(request, { sessionId: 'temp-session', configOptions: buildOptions('neon', ['low', 'medium', 'high', 'xhigh'], 'high') });
         } else if (request.method === 'session/resume') {
-          // Simulate real CLI behavior where resume returns the default model instead of the previously selected model.
-          result(request, { sessionId, configOptions: buildOptions('neon', ['low', 'medium', 'high', 'xhigh'], 'high') });
+          assert.fail('catalog scan must not resume or mutate saved sessions');
         } else if (request.method === 'session/set_config_option') {
+          configuredValues.push([request.params.configId, request.params.value]);
           if (request.params.value === 'opus') {
             result(request, { configOptions: buildOptions('opus', ['low', 'medium', 'high'], 'high') });
           } else if (request.params.value === 'orchestrator') {
             result(request, { configOptions: buildOptions('orchestrator', [], '') });
+          } else if (request.params.value === 'neon') {
+            result(request, { configOptions: buildOptions('neon', ['low', 'medium', 'high', 'xhigh'], 'high') });
+          } else {
+            result(request, { configOptions: buildOptions('neon', ['low', 'medium', 'high', 'xhigh'], request.params.value) });
           }
         } else if (request.method === 'session/close') {
           result(request, {});
@@ -333,35 +340,96 @@ test('jh:antigravity-models previews model-specific thinking levels without muta
     activeRuns: new Set()
   });
   try {
-    // 1. Even when modelId matches session.antigravityModelId, preview queries that model's exact thinking levels
-    //    using a temporary session and keeps defaultModelId as the CLI's default model.
-    const opus = await handlers.get('jh:antigravity-models')(null, 'test', 'chat', 'opus');
+    // 1. Concurrent initial requests share a single ACP launch and scan all models' thinking levels in one session.
+    const [opus, orchestrator] = await Promise.all([
+      handlers.get('jh:antigravity-models')(null, 'test', 'chat', 'opus'),
+      handlers.get('jh:antigravity-models')(null, 'test', 'chat', 'orchestrator')
+    ]);
+    assert.equal(launches, 1);
     assert.equal(opus.modelId, 'opus');
     assert.equal(opus.defaultModelId, 'neon');
     assert.deepEqual(opus.thinkingLevels.map(level => level.id), ['low', 'medium', 'high']);
     assert.equal(opus.thinkingLevel, 'high');
+    assert.deepEqual(Object.keys(opus.thinkingByModel).sort(), ['neon', 'opus', 'orchestrator']);
+    assert.deepEqual(opus.models.find(m => m.id === 'neon').thinkingLevels.map(level => level.id), ['low', 'medium', 'high', 'xhigh']);
+    assert.equal(opus.models.find(m => m.id === 'opus').thinkingLevel, 'high');
+    assert.deepEqual(opus.models.find(m => m.id === 'orchestrator').thinkingLevels, []);
     assert.ok(!methods.includes('session/resume'));
+    // Initial default model is restored before closing the temp session.
+    assert.deepEqual(configuredValues.at(-1), ['model', 'neon']);
 
-    // 2. Models without thought_level return an empty thinkingLevels list.
-    const orchestrator = await handlers.get('jh:antigravity-models')(null, 'test', 'chat', 'orchestrator');
+    // 2. Models without thought_level return an empty thinkingLevels list from cache.
     assert.equal(orchestrator.modelId, 'orchestrator');
     assert.equal(orchestrator.defaultModelId, 'neon');
     assert.deepEqual(orchestrator.thinkingLevels, []);
     assert.equal(orchestrator.thinkingLevel, '');
 
-    // 3. Retired/unknown models return modelUnavailable while preserving the full model list for recovery.
+    // 3. Retired/unknown models return modelUnavailable from cache without spawning ACP again.
     const retired = await handlers.get('jh:antigravity-models')(null, 'test', 'chat', 'retired-model');
     assert.equal(retired.modelUnavailable, true);
     assert.deepEqual(retired.models.map(model => model.id), ['neon', 'opus', 'orchestrator']);
     assert.deepEqual(retired.thinkingLevels, []);
 
-    // 4. Empty modelId ("Current Antigravity model") inspects the saved session via session/resume.
+    // 4. Empty modelId ("Current Antigravity model") returns default model levels from cache without spawning ACP.
     const current = await handlers.get('jh:antigravity-models')(null, 'test', 'chat', '');
     assert.equal(current.modelId, 'neon');
     assert.equal(current.defaultModelId, 'neon');
     assert.deepEqual(current.thinkingLevels.map(level => level.id), ['low', 'medium', 'high', 'xhigh']);
-    assert.ok(methods.includes('session/resume'));
+    assert.equal(launches, 1);
+
+    // 5. Explicit refresh spawns a fresh ACP scan.
+    const refreshed = await handlers.get('jh:antigravity-models')(null, 'test', 'chat', 'opus', { refresh: true });
+    assert.equal(refreshed.modelId, 'opus');
+    assert.equal(launches, 2);
+
+    // 6. Clearing cache (e.g. on sign-in / sign-out) invalidates cached catalog for the next call.
+    antigravityChats.clearCache();
+    await handlers.get('jh:antigravity-models')(null, 'test', 'chat', '');
+    assert.equal(launches, 3);
   } finally { antigravityChats.close(); }
+});
+
+test('registerAntigravityIpc notifies onAuthChange when signing in or signing out', async () => {
+  let signedIn = false;
+  let authChanges = 0;
+  const handlers = new Map();
+  const { child, send, result } = fixture(message => {
+    switch (message.method) {
+      case 'initialize':
+        result(message, { protocolVersion: 1, authMethods: [{ id: 'oauth-personal' }],
+          agentCapabilities: { auth: { logout: true } } });
+        break;
+      case 'session/new':
+        if (!signedIn) send({ id: message.id, error: { code: -32000 } });
+        else result(message, { sessionId, configOptions: modelOptions('flash', ['low', 'high'], 'low') });
+        break;
+      case 'authenticate':
+        signedIn = true;
+        result(message, {});
+        break;
+      case 'logout':
+        signedIn = false;
+        result(message, {});
+        break;
+    }
+  });
+  const close = registerAntigravityIpc({
+    handleMain: (method, callback) => handlers.set(method, callback),
+    settings: () => ({ projects: [{ id: 'test', directory: 'C:/example/project' }] }),
+    locate: () => 'agy',
+    launch: () => child,
+    events: () => {},
+    onAuthChange: () => { authChanges += 1; }
+  });
+  try {
+    const opened = await handlers.get('jh:antigravity-open')(null, 'test');
+    assert.equal(opened.connected, false);
+    assert.equal(authChanges, 0);
+    await handlers.get('jh:antigravity-sign-in')(null, opened.id);
+    assert.equal(authChanges, 1);
+    await handlers.get('jh:antigravity-sign-out')(null, opened.id);
+    assert.equal(authChanges, 2);
+  } finally { close(); }
 });
 
 test('jh:chat applies and persists selected Antigravity model and thinking level', async () => {
@@ -422,30 +490,86 @@ test('jh:chat applies and persists selected Antigravity model and thinking level
   } finally { antigravityChats.close(); }
 });
 
-test('Composer renders Antigravity agent badge with localized thinking level', async () => {
+test('Composer renders Antigravity real per-model thinking level names directly from ACP catalog', async () => {
   const { createServer } = await import('vite');
   const vite = await createServer({ configFile: false, server: { middlewareMode: true, hmr: false, watch: null } });
   try {
     const { Composer } = await vite.ssrLoadModule('/apps/ui/src/Composer.jsx');
     const { antigravityAgent } = await vite.ssrLoadModule('/apps/ui/src/model-connection.js');
     const { translator } = await vite.ssrLoadModule('/apps/ui/src/locale.js');
+    const catalog = {
+      models: [
+        {
+          id: 'gemini-4-neon',
+          name: 'Gemini 4 Neon',
+          thinkingLevels: [
+            { id: 'low', name: 'Low' },
+            { id: 'medium', name: 'Medium' },
+            { id: 'high', name: 'High' },
+            { id: 'xhigh', name: 'Extra' }
+          ],
+          thinkingLevel: 'high'
+        },
+        {
+          id: 'gemini-pro-orchestrator-neon',
+          name: 'Orchestrator (Neon)',
+          thinkingLevels: [],
+          thinkingLevel: ''
+        },
+        {
+          id: 'claude-opus-5-5',
+          name: 'Claude Opus 5.5',
+          thinkingLevels: [
+            { id: 'low', name: 'Low' },
+            { id: 'medium', name: 'Medium' },
+            { id: 'high', name: 'High' }
+          ],
+          thinkingLevel: 'medium'
+        }
+      ],
+      defaultModelId: 'gemini-4-neon',
+      modelId: 'gemini-4-neon',
+      thinkingLevels: [
+        { id: 'low', name: 'Low' },
+        { id: 'medium', name: 'Medium' },
+        { id: 'high', name: 'High' },
+        { id: 'xhigh', name: 'Extra' }
+      ],
+      thinkingLevel: 'high'
+    };
     const baseProps = {
       draft: '', setDraft: () => {}, project: { id: 'p1' }, loading: false, sendBlocked: false,
       run: null, send: () => {}, stop: () => {}, parts: [], remove: () => {}, attach: () => {},
       availableParts: [], loadParts: () => {}, addPart: () => {}, permission: 'assist',
       setPermission: () => {}, durable: false, setDurable: null, models: [antigravityAgent],
       modelId: antigravityAgent.id, model: antigravityAgent, sessionId: 's1',
-      loadAntigravityModels: async () => ({ models: [], modelId: '', thinkingLevels: [], thinkingLevel: '' }),
+      antigravityCatalog: catalog, antigravityLoading: false,
+      loadAntigravityModels: () => assert.fail('Should not reload when catalog is already cached'),
       antigravityModelId: 'gemini-4-neon', selectAntigravityModel: () => {},
       antigravityThinkingLevel: 'xhigh', selectAntigravityThinking: () => {},
       defaultModelId: '', effort: '', setEffort: () => {}, fast: false, setFast: () => {},
       selectModel: () => {}, settings: () => {}, canSteer: false, queueTask: null, changingPermission: false
     };
-    const zhHtml = renderToStaticMarkup(React.createElement(Composer, { ...baseProps, t: translator('zh') }));
-    assert.match(zhHtml, /Google Antigravity/);
-    assert.match(zhHtml, /<span class="effort-label">很高<\/span>/);
-    const enHtml = renderToStaticMarkup(React.createElement(Composer, { ...baseProps, t: translator('en') }));
-    assert.match(enHtml, /<span class="effort-label">Very high<\/span>/);
+    // Exact ACP tier name "Extra" is preserved verbatim instead of hardcoded effortLabels.
+    const extraHtml = renderToStaticMarkup(React.createElement(Composer, { ...baseProps, t: translator('zh') }));
+    assert.match(extraHtml, /Google Antigravity/);
+    assert.match(extraHtml, /<span class="effort-label">Extra<\/span>/);
+    // Switching to another model with empty antigravityThinkingLevel displays that model's real ACP default ("Medium").
+    const opusDefaultHtml = renderToStaticMarkup(React.createElement(Composer, {
+      ...baseProps,
+      t: translator('zh'),
+      antigravityModelId: 'claude-opus-5-5',
+      antigravityThinkingLevel: ''
+    }));
+    assert.match(opusDefaultHtml, /<span class="effort-label">Medium<\/span>/);
+    // Orchestrator models have no thought_level so no effort badge is rendered.
+    const orchestratorHtml = renderToStaticMarkup(React.createElement(Composer, {
+      ...baseProps,
+      t: translator('zh'),
+      antigravityModelId: 'gemini-pro-orchestrator-neon',
+      antigravityThinkingLevel: ''
+    }));
+    assert.doesNotMatch(orchestratorHtml, /class="effort-label"/);
   } finally {
     await vite.close();
   }

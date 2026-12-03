@@ -59,7 +59,7 @@ class BackendUtilitiesTest {
                     assertNotNull(line, id);
                     var reply = json.readTree(line);
                     assertEquals(id, reply.path("id").asText());
-                    if ("next".equals(id)) assertEquals("0.3.0", reply.at("/result/version").asText());
+                    if ("next".equals(id)) assertEquals("0.3.1", reply.at("/result/version").asText());
                     else assertFalse(reply.path("error").asText().isBlank());
                 }
                 assertFalse(loop.isDone());

@@ -475,7 +475,7 @@ export default function SettingsDialog({
         </nav>
         <div className="settings-nav-footer">
           <span>JHarness</span>
-          <span>v0.3.0</span>
+          <span>v0.3.1</span>
         </div>
       </aside>
 

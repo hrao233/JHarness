@@ -10,12 +10,13 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
     if (!found) return { presetId: '', presetName: '', presetInstructions: '' };
     return { presetId: found.id, presetName: found.name || '', presetInstructions: found.instructions || '' };
   }
-  handleMain('jh:antigravity-models', (_, projectId, sessionId, modelId) => {
+  handleMain('jh:antigravity-models', (_, projectId, sessionId, modelId, options) => {
     const project = settings().projects.find(item => item.id === projectId);
     const session = project?.sessions.find(item => item.id === sessionId);
     if (!project || (sessionId && !session)) throw new Error('找不到此会话。');
     const previewModelId = typeof modelId === 'string' ? modelId : '';
-    return antigravityChats.catalog(project.directory, session?.antigravitySessionId, previewModelId);
+    const refresh = options === true || options?.refresh === true;
+    return antigravityChats.catalog(project.directory, session?.antigravitySessionId, previewModelId, { refresh });
   });
   handleMain('jh:chat', async (_, projectId, sessionId, message, runId, options = {}) => {
     const selected = context(projectId, sessionId);

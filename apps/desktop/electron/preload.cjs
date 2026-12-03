@@ -77,7 +77,8 @@ contextBridge.exposeInMainWorld('jharness', {
   chatGptTestModel: (id, model) => ipcRenderer.invoke('jh:chatgpt-test-model', id, model),
   chatGptSaveModel: (id, model, makeDefault) => ipcRenderer.invoke('jh:chatgpt-save-model', id, model, makeDefault),
   antigravityOpen: projectId => ipcRenderer.invoke('jh:antigravity-open', projectId),
-  antigravityModels: (projectId, sessionId, modelId) => ipcRenderer.invoke('jh:antigravity-models', projectId, sessionId, modelId),
+  antigravityModels: (projectId, sessionId, modelId, options) =>
+    ipcRenderer.invoke('jh:antigravity-models', projectId, sessionId, modelId, options),
   antigravitySignIn: id => ipcRenderer.invoke('jh:antigravity-sign-in', id),
   antigravitySignOut: id => ipcRenderer.invoke('jh:antigravity-sign-out', id),
   antigravityClose: id => ipcRenderer.invoke('jh:antigravity-close', id),

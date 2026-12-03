@@ -244,7 +244,7 @@ npm run test:packaged-recovery
 
 `npm run package:win` 还会隐藏启动打包后的 Electron 应用，等待 React 渲染完成后检查页面文本，避免生成只因路径错误而白屏的 EXE。实际可用产物位于 `release/win-unpacked/JHarness.exe`。
 
-Windows 便携包包含 [版本说明](docs/releases/0.3.0.md)和逐文件 SHA-256 清单。清单记录构建时的 Git 提交和工作区状态；校验会检查包内文件是否有缺失、多出或变化。用 `npm run verify:release` 校验本地包，下载 CI 构建并解压后可用 `npm run verify:release -- <解压目录>` 校验。
+Windows 便携包包含 [版本说明](docs/releases/0.3.1.md)和逐文件 SHA-256 清单。清单记录构建时的 Git 提交和工作区状态；校验会检查包内文件是否有缺失、多出或变化。用 `npm run verify:release` 校验本地包，下载 CI 构建并解压后可用 `npm run verify:release -- <解压目录>` 校验。
 
 [产品成熟度路线图](docs/roadmap/jharness.md)列出了当前状态、后续阶段和每阶段的验收场景。[迁移进度](docs/progress/agentscope-lite.md)记录 AgentScope Lite 的迁移结果与验证。[架构](docs/architecture/agentscope-lite.md)、[设计决策](docs/decisions/)和[调研](docs/research/harness-landscape.md)提供技术背景。
 

@@ -204,7 +204,7 @@ function acpConnection(child, onEvent, askPermission) {
   }
   async function initialize(cwd, savedId) {
     ready = await call('initialize', { protocolVersion: 1, clientCapabilities: {},
-      clientInfo: { name: 'jharness', title: 'JHarness', version: '0.3.0' } });
+      clientInfo: { name: 'jharness', title: 'JHarness', version: '0.3.1' } });
     if (ready?.protocolVersion !== 1) throw new Error('当前 Antigravity 版本与 ACP 1 不兼容。');
     try { await openSession(cwd, savedId); } catch (error) { if (error.code !== -32000) throw error; }
     return state();
@@ -299,6 +299,8 @@ function acpConnection(child, onEvent, askPermission) {
     } finally { close(); }
   }
   return { initialize, signIn, signOut, configure, prompt, cancel, close, release,
+    connected: () => Boolean(sessionId && !closed),
+    hasModelConfig: () => Boolean(menu?.configId),
     nativeId: () => sessionId,
     acceptsImages: () => ready?.agentCapabilities?.promptCapabilities?.image === true };
 }
@@ -325,6 +327,9 @@ async function askAntigravityPermission(dialog, getWin, tool) {
 function createAntigravityChats({ call, changeSession, resolveProxy, emit, askPermission,
     locate = findAntigravity, launch = spawn }) {
   const runs = new Map();
+  let catalogCache = null;
+  let catalogPromise = null;
+  let catalogGeneration = 0;
 
   function requireCli() {
     const bin = locate();
@@ -332,28 +337,105 @@ function createAntigravityChats({ call, changeSession, resolveProxy, emit, askPe
     return bin;
   }
 
-  async function catalog(cwd, savedId, previewModelId) {
+  function clearCache() {
+    catalogGeneration += 1;
+    catalogCache = null;
+    catalogPromise = null;
+  }
+
+  function formatCatalog(full, previewModelId) {
+    const requested = typeof previewModelId === 'string' ? previewModelId : '';
+    if (requested && !full.models.some(model => model.id === requested)) {
+      return {
+        models: full.models,
+        modelId: full.defaultModelId,
+        defaultModelId: full.defaultModelId,
+        thinkingLevels: [],
+        thinkingLevel: '',
+        thinkingByModel: full.thinkingByModel,
+        modelUnavailable: true
+      };
+    }
+    const targetId = requested || full.defaultModelId;
+    const entry = full.thinkingByModel[targetId] || { thinkingLevels: [], thinkingLevel: '' };
+    return {
+      models: full.models,
+      modelId: targetId,
+      defaultModelId: full.defaultModelId,
+      thinkingLevels: entry.thinkingLevels,
+      thinkingLevel: entry.thinkingLevel,
+      thinkingByModel: full.thinkingByModel
+    };
+  }
+
+  async function fetchFullCatalog(cwd) {
     const bin = requireCli();
     const env = await agentEnvironment(resolveProxy);
     const agent = startAgent(bin, cwd, env, () => {}, () => false, launch);
     try {
-      const initial = await agent.initialize(cwd, previewModelId ? undefined : savedId);
+      const initial = await agent.initialize(cwd);
       if (!initial.connected) throw new Error('请在模型设置登录 Google Antigravity。');
-      if (!previewModelId || previewModelId === initial.modelId) {
-        return {
-          models: initial.models, modelId: initial.modelId, defaultModelId: initial.modelId,
-          thinkingLevels: initial.thinkingLevels, thinkingLevel: initial.thinkingLevel
+      const thinkingByModel = {};
+      if (initial.modelId) {
+        thinkingByModel[initial.modelId] = {
+          thinkingLevels: initial.thinkingLevels,
+          thinkingLevel: initial.thinkingLevel
         };
       }
-      if (!initial.models.some(model => model.id === previewModelId)) {
-        return {
-          models: initial.models, modelId: initial.modelId, defaultModelId: initial.modelId,
-          thinkingLevels: [], thinkingLevel: '', modelUnavailable: true
-        };
+      if (agent.hasModelConfig()) {
+        let switched = false;
+        for (const model of initial.models) {
+          if (!model?.id || Object.hasOwn(thinkingByModel, model.id)) continue;
+          if (!agent.connected()) break;
+          try {
+            const next = await agent.configure(model.id);
+            switched = true;
+            thinkingByModel[model.id] = {
+              thinkingLevels: next.thinkingLevels,
+              thinkingLevel: next.thinkingLevel
+            };
+          } catch {
+            if (!agent.connected()) break;
+          }
+        }
+        if (switched && initial.modelId && agent.connected()) {
+          await agent.configure(initial.modelId, initial.thinkingLevel).catch(() => {});
+        }
       }
-      const { models, modelId, thinkingLevels, thinkingLevel } = await agent.configure(previewModelId);
-      return { models, modelId, defaultModelId: initial.modelId, thinkingLevels, thinkingLevel };
+      const models = initial.models.map(model => {
+        const entry = thinkingByModel[model.id] || { thinkingLevels: [], thinkingLevel: '' };
+        return {
+          ...model,
+          thinkingLevels: entry.thinkingLevels,
+          thinkingLevel: entry.thinkingLevel
+        };
+      });
+      return {
+        models,
+        defaultModelId: initial.modelId,
+        thinkingByModel
+      };
     } finally { await agent.release().catch(() => {}); }
+  }
+
+  async function catalog(cwd, _savedId, previewModelId, options = {}) {
+    const forceRefresh = options === true || options?.refresh === true;
+    if (!forceRefresh && catalogCache) {
+      return formatCatalog(catalogCache, previewModelId);
+    }
+    if (forceRefresh) catalogCache = null;
+    if (!catalogPromise || forceRefresh) {
+      const generation = ++catalogGeneration;
+      const pending = fetchFullCatalog(cwd).then(full => {
+        if (generation === catalogGeneration) catalogCache = full;
+        return full;
+      }).finally(() => {
+        if (catalogPromise === pending) catalogPromise = null;
+      });
+      catalogPromise = pending;
+    }
+    const full = await catalogPromise;
+    return formatCatalog(full, previewModelId);
   }
 
   async function start({ selected, session, runId, message, parts, modelId, thinkingLevel }) {
@@ -390,10 +472,29 @@ function createAntigravityChats({ call, changeSession, resolveProxy, emit, askPe
       context = await call('antigravityContext', { ...selected, resume: Boolean(session.antigravitySessionId) });
       run.agent = startAgent(bin, selected.projectPath, env, relay, askPermission, launch);
       const state = await run.agent.initialize(selected.projectPath, session.antigravitySessionId);
-      if (!state.connected) throw new Error('请在模型设置登录 Google Antigravity。');
+      if (!state.connected) {
+        clearCache();
+        throw new Error('请在模型设置登录 Google Antigravity。');
+      }
       if (parts.some(part => part.image) && !run.agent.acceptsImages())
         throw new Error('当前 Antigravity CLI 未声明支持图片。请移除图片后重试。');
-      await run.agent.configure(modelId, thinkingLevel);
+      const configured = await run.agent.configure(modelId, thinkingLevel);
+      if (catalogCache && configured.modelId) {
+        const nextEntry = {
+          thinkingLevels: configured.thinkingLevels,
+          thinkingLevel: configured.thinkingLevel
+        };
+        catalogCache = {
+          ...catalogCache,
+          models: catalogCache.models.map(item => item.id === configured.modelId
+            ? { ...item, ...nextEntry }
+            : item),
+          thinkingByModel: {
+            ...catalogCache.thinkingByModel,
+            [configured.modelId]: nextEntry
+          }
+        };
+      }
       if (run.stopped) throw new Error('已停止 Antigravity 连接。');
       title = changeSession(selected.projectId, selected.sessionId, entry => {
         entry.antigravitySessionId = run.agent.nativeId();
@@ -424,6 +525,7 @@ function createAntigravityChats({ call, changeSession, resolveProxy, emit, askPe
         event('loop-phase', { phase: 'reasoning', step: 1 });
         status = (await run.agent.prompt(message, content)).stopReason;
       } catch (error) {
+        if (error?.code === -32000) clearCache();
         event('error', { message: error.message });
       }
       try {
@@ -450,7 +552,7 @@ function createAntigravityChats({ call, changeSession, resolveProxy, emit, askPe
     return true;
   }
 
-  return { catalog, start, stop, close() {
+  return { catalog, clearCache, start, stop, close() {
     for (const run of runs.values()) {
       run.stopped = true;
       run.agent?.close();
@@ -458,7 +560,7 @@ function createAntigravityChats({ call, changeSession, resolveProxy, emit, askPe
   } };
 }
 
-function registerAntigravityIpc({ handleMain, settings, dialog, getWin, events, resolveProxy,
+function registerAntigravityIpc({ handleMain, settings, dialog, getWin, events, resolveProxy, onAuthChange,
     locate = findAntigravity, launch = spawn }) {
   let active;
   let opening;
@@ -496,8 +598,17 @@ function registerAntigravityIpc({ handleMain, settings, dialog, getWin, events, 
       if (opening === id) opening = undefined;
     }
   });
-  handleMain('jh:antigravity-sign-in', (_, id) => { const { agent, cwd } = get(id); return agent.signIn(cwd); });
-  handleMain('jh:antigravity-sign-out', (_, id) => get(id).agent.signOut());
+  handleMain('jh:antigravity-sign-in', async (_, id) => {
+    const { agent, cwd } = get(id);
+    const result = await agent.signIn(cwd);
+    onAuthChange?.();
+    return result;
+  });
+  handleMain('jh:antigravity-sign-out', async (_, id) => {
+    const result = await get(id).agent.signOut();
+    onAuthChange?.();
+    return result;
+  });
   handleMain('jh:antigravity-close', (_, id) => { if (active?.id === id) close(); });
   return close;
 }

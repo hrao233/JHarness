@@ -140,6 +140,10 @@ function App() {
   const model = models.find(value => value.id === (modelId || data.defaultModelId));
   const [antigravityModelId, setAntigravityModelId] = useState('');
   const [antigravityThinkingLevel, setAntigravityThinkingLevel] = useState('');
+  const [antigravityCatalog, setAntigravityCatalog] = useState(null);
+  const [antigravityLoading, setAntigravityLoading] = useState(false);
+  const antigravityRequest = useRef(0);
+  const antigravityInFlight = useRef(null);
   const externalAgent = isAntigravity(model);
   const effectiveEffort = model?.effortLevels?.includes(effort) ? effort : model?.initialEffort || '';
   const effectiveFast = !!model?.fastTier && fast;
@@ -162,6 +166,52 @@ function App() {
       ? [...new Set(latestReport.checkpoints.filter(cp => ['SUCCESS', 'RESTORED'].includes(cp.status))
           .map(cp => cp.path))] : [];
   const refreshReports = () => setReportRevision(value => value + 1);
+
+  function resetAntigravityCatalog() {
+    ++antigravityRequest.current;
+    antigravityInFlight.current = null;
+    setAntigravityCatalog(null);
+    setAntigravityLoading(false);
+  }
+
+  async function loadAntigravityCatalog(previewId = antigravityModelId, options = {}) {
+    if (!api.antigravityModels || !project) return null;
+    const refresh = options === true || options?.refresh === true;
+    const targetId = previewId || antigravityCatalog?.defaultModelId || antigravityCatalog?.modelId || '';
+    const targetModel = antigravityCatalog?.models?.find(value => value.id === targetId);
+    const hasEntry = !refresh
+      && Boolean(antigravityCatalog?.models)
+      && (!targetId
+        || !targetModel
+        || Array.isArray(targetModel.thinkingLevels)
+        || (antigravityCatalog.thinkingByModel && Object.hasOwn(antigravityCatalog.thinkingByModel, targetId)));
+    if (hasEntry) return antigravityCatalog;
+    if (!refresh && antigravityInFlight.current) return antigravityInFlight.current;
+    const request = ++antigravityRequest.current;
+    setAntigravityLoading(true);
+    setAntigravityCatalog(previous => previous?.models ? { ...previous, error: '' } : null);
+    const task = api.antigravityModels(project.id, session?.id, previewId, { refresh }).then(
+      catalog => {
+        if (request === antigravityRequest.current) setAntigravityCatalog(catalog);
+        return catalog;
+      },
+      error => {
+        if (request === antigravityRequest.current) setAntigravityCatalog({ error: errText(error) });
+        return null;
+      }
+    ).finally(() => {
+      if (antigravityInFlight.current === task) antigravityInFlight.current = null;
+      if (request === antigravityRequest.current) setAntigravityLoading(false);
+    });
+    antigravityInFlight.current = task;
+    return task;
+  }
+
+  useEffect(() => {
+    if (externalAgent && !showAntigravity && project && api.antigravityModels && !antigravityCatalog && !antigravityLoading) {
+      void loadAntigravityCatalog(antigravityModelId);
+    }
+  }, [externalAgent, showAntigravity, project?.id, antigravityCatalog, antigravityLoading]);
 
   useEffect(() => {
     if (!selected?.session || run || loading || (!latestRun && panel !== 'reports')) return;
@@ -720,6 +770,26 @@ function App() {
     setModelId(modelId);
     setAntigravityModelId(antigravityModelId);
     setAntigravityThinkingLevel(antigravityThinkingLevel);
+    if (externalAgent && antigravityThinkingLevel) {
+      setAntigravityCatalog(previous => {
+        if (!previous?.models) return previous;
+        const appliedModelId = antigravityModelId || previous.defaultModelId || previous.modelId;
+        const entry = appliedModelId ? previous.thinkingByModel?.[appliedModelId] : null;
+        if (!appliedModelId) return previous;
+        return {
+          ...previous,
+          models: previous.models.map(item => item.id === appliedModelId
+            ? { ...item, thinkingLevel: antigravityThinkingLevel }
+            : item),
+          ...(entry ? {
+            thinkingByModel: {
+              ...previous.thinkingByModel,
+              [appliedModelId]: { ...entry, thinkingLevel: antigravityThinkingLevel }
+            }
+          } : {})
+        };
+      });
+    }
     setEffort(effectiveEffort);
     setFast(effectiveFast);
     setPerm(perm);
@@ -1081,7 +1151,8 @@ function App() {
           addPart={part => appendParts([part])}
           permission={perm} setPermission={changePermission} durable={durable} setDurable={externalAgent ? null : setDurable}
           models={models} modelId={modelId} model={model}
-          loadAntigravityModels={api.antigravityModels && project ? id => api.antigravityModels(project.id, session?.id, id) : null}
+          antigravityCatalog={antigravityCatalog} antigravityLoading={antigravityLoading}
+          loadAntigravityModels={api.antigravityModels && project ? loadAntigravityCatalog : null}
           antigravityModelId={antigravityModelId} selectAntigravityModel={id => {
             setAntigravityModelId(id);
             setAntigravityThinkingLevel('');
@@ -1109,7 +1180,8 @@ function App() {
       onPartsChanged={() => { setAvailableParts(null); void loadParts(); }}
       onWorktreesChanged={worktreesChanged} openWorktree={target => select(target, target.sessions[0])}/>}
     {showAntigravity && project && <Suspense fallback={null}><AntigravityDialog api={api} project={project}
-      t={t} errorText={errText} close={() => setShowAntigravity(false)}/></Suspense>}
+      t={t} errorText={errText} onAuthChange={resetAntigravityCatalog}
+      close={() => { setShowAntigravity(false); if (antigravityCatalog?.error) resetAntigravityCatalog(); }}/></Suspense>}
     {showSettings && <Suspense fallback={null}><SettingsDialog api={api} t={t} errorText={errText} initialTab={showSettings}
       appearance={appearance} onAppearance={next => setData(state => ({ ...state, appearance: next }))}
       onSkillsChanged={() => { setAvailableParts(null); void loadParts(); }}

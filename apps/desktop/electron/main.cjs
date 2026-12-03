@@ -248,14 +248,15 @@ function register() {
   require('./ipc-settings.cjs').registerIpcSettings(ipcContext);
   registerChatGptIpc({ handleMain, chatGptAccounts, changeSettings, publicSettings, call });
   const resolveProxy = url => session.defaultSession.resolveProxy(url);
-  const closeAntigravitySettings = registerAntigravityIpc({
-    handleMain, settings, dialog, getWin: () => win,
-    resolveProxy,
-    events: update => { if (win && !win.isDestroyed()) win.webContents.send('jh:antigravity-event', update); }
-  });
   const antigravityChats = createAntigravityChats({ call, changeSession, resolveProxy,
     emit: event => { if (win && !win.isDestroyed()) win.webContents.send('jh:event', event); },
     askPermission: tool => askAntigravityPermission(dialog, () => win, tool)
+  });
+  const closeAntigravitySettings = registerAntigravityIpc({
+    handleMain, settings, dialog, getWin: () => win,
+    resolveProxy,
+    onAuthChange: () => antigravityChats.clearCache(),
+    events: update => { if (win && !win.isDestroyed()) win.webContents.send('jh:antigravity-event', update); }
   });
   closeAntigravity = () => { closeAntigravitySettings(); antigravityChats.close(); };
   require('./ipc-conversation.cjs').registerConversationIpc({ handleMain, call, context, settings,

@@ -3,7 +3,7 @@ import { X } from 'lucide-react';
 
 const installUrl = 'https://antigravity.google/docs/getting-started?tab=cli';
 
-export default function AntigravityDialog({ api, project, close, t, errorText }) {
+export default function AntigravityDialog({ api, project, close, t, errorText, onAuthChange }) {
   const modal = useRef(null);
   const [attempt, setAttempt] = useState(0);
   const [connection, setConnection] = useState(null);
@@ -58,11 +58,15 @@ export default function AntigravityDialog({ api, project, close, t, errorText })
       {!connection && <button type="button" className="secondary"
         onClick={() => act('install', () => api.openExternalUrl(installUrl))}>{t('安装说明', 'Installation')}</button>}
       {connection && !connection.connected && connection.canSignIn && <button type="button" className="secondary"
-        onClick={() => act('sign-in', async () => setConnection({ id: connection.id,
-          ...await api.antigravitySignIn(connection.id) }))} disabled={!!busy}>{t('使用 Google 登录', 'Sign in with Google')}</button>}
+        onClick={() => act('sign-in', async () => {
+          setConnection({ id: connection.id, ...await api.antigravitySignIn(connection.id) });
+          onAuthChange?.();
+        })} disabled={!!busy}>{t('使用 Google 登录', 'Sign in with Google')}</button>}
       {connection?.connected && connection.canSignOut && <button type="button" className="secondary"
-        onClick={() => act('sign-out', async () => setConnection({ id: connection.id,
-          ...await api.antigravitySignOut(connection.id) }))} disabled={!!busy}>{t('退出 Antigravity', 'Sign out of Antigravity')}</button>}
+        onClick={() => act('sign-out', async () => {
+          setConnection({ id: connection.id, ...await api.antigravitySignOut(connection.id) });
+          onAuthChange?.();
+        })} disabled={!!busy}>{t('退出 Antigravity', 'Sign out of Antigravity')}</button>}
     </div>
     {connection?.connected && <small role="status">{t('已连接 Google Antigravity', 'Connected to Google Antigravity')}
       {currentModel && ' · ' + currentModel}</small>}

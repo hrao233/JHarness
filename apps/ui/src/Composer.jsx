@@ -3,7 +3,7 @@ import { chinese } from './locale.js';
 import { chatGptUsageUrl, isAntigravity, isChatGptPlan } from './model-connection.js';
 import { findMention, rankMentions } from './composer-mentions.js';
 import { ArrowUp, Check, ChevronDown, ChevronRight, Compass, FileText, FolderOpen, Hand, History, Image, ListPlus, Paperclip, Plus,
-  Sparkles, TriangleAlert, Puzzle, ShieldAlert, ShieldCheck, Square, X, Zap } from 'lucide-react';
+  RotateCw, Sparkles, TriangleAlert, Puzzle, ShieldAlert, ShieldCheck, Square, X, Zap } from 'lucide-react';
 
 const permissionOptions = [
   { id: 'plan', label: ['规划模式', 'Plan'], description: ['只读探索代码库并输出实施方案（PLAN.md），不修改项目文件', 'Explore the project and propose a plan without editing files.'], Icon: Compass },
@@ -22,7 +22,8 @@ const partIcons = { file: FileText, folder: FolderOpen, image: Image, skill: Fil
 export function Composer({ t = chinese, draft, setDraft, project, loading, sendBlocked, run, send, stop, parts, remove, attach,
     pasteImage, dropFiles, loadProjectFiles, loadMentionResources,
     availableParts, loadParts, addPart, permission, setPermission, durable, setDurable, models, modelId, model,
-    sessionId, loadAntigravityModels, antigravityModelId, selectAntigravityModel,
+    sessionId, antigravityCatalog: externalAntigravityCatalog, antigravityLoading: externalAntigravityLoading,
+    loadAntigravityModels, antigravityModelId, selectAntigravityModel,
     antigravityThinkingLevel, selectAntigravityThinking, errorText = error => String(error?.message || error),
     defaultModelId, effort, setEffort, fast, setFast, selectModel, settings, canSteer, queueTask, changingPermission, openExternal,
     sendKey = 'enter', busyBehavior = 'steer', presets = [], presetId = '', selectPreset, openPresetSettings }) {
@@ -38,8 +39,11 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
   const box = useRef(null);
   const inputRef = useRef(null);
   const permissionButton = useRef(null);
-  const [antigravityCatalog, setAntigravityCatalog] = useState(null);
-  const [antigravityLoading, setAntigravityLoading] = useState(false);
+  const [localAntigravityCatalog, setLocalAntigravityCatalog] = useState(null);
+  const [localAntigravityLoading, setLocalAntigravityLoading] = useState(false);
+  const controlledAntigravity = externalAntigravityCatalog !== undefined || externalAntigravityLoading !== undefined;
+  const antigravityCatalog = controlledAntigravity ? externalAntigravityCatalog : localAntigravityCatalog;
+  const antigravityLoading = controlledAntigravity ? Boolean(externalAntigravityLoading) : localAntigravityLoading;
   const catalogRequest = useRef(0);
   const menuId = useId();
   const projectId = project?.id;
@@ -105,12 +109,6 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
     setMenu(null);
     setMention(null);
   }, [projectId, run, loading]);
-
-  useEffect(() => {
-    ++catalogRequest.current;
-    setAntigravityCatalog(null);
-    setAntigravityLoading(false);
-  }, [projectId, sessionId, modelId]);
 
   useEffect(() => {
     if (!searchFiles || !loadProjectFiles || fileCache.projectId === projectId) return;
@@ -202,35 +200,69 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
     if (next === 'add' && menu !== 'add') void loadParts();
   }
 
-  async function refreshAntigravityCatalog(id, keepModels = false) {
+  async function refreshAntigravityCatalog(id, options = {}) {
     if (!loadAntigravityModels) return;
+    const refresh = options === true || options?.refresh === true;
+    const keepModels = refresh || options?.keepModels === true;
+    if (controlledAntigravity) {
+      await loadAntigravityModels(id, { refresh });
+      return;
+    }
     const request = ++catalogRequest.current;
-    setAntigravityLoading(true);
-    if (!keepModels) setAntigravityCatalog(null);
-    else setAntigravityCatalog(previous => previous?.models ? { ...previous, error: '', modelUnavailable: false } : null);
+    setLocalAntigravityLoading(true);
+    if (!keepModels) setLocalAntigravityCatalog(null);
+    else setLocalAntigravityCatalog(previous => previous?.models ? { ...previous, error: '', modelUnavailable: false } : null);
     try {
-      const catalog = await loadAntigravityModels(id);
-      if (request === catalogRequest.current) setAntigravityCatalog(catalog);
+      const catalog = await loadAntigravityModels(id, { refresh });
+      if (request === catalogRequest.current) setLocalAntigravityCatalog(catalog);
     } catch (error) {
-      if (request === catalogRequest.current) setAntigravityCatalog({ error: errorText(error) });
+      if (request === catalogRequest.current) setLocalAntigravityCatalog({ error: errorText(error) });
     } finally {
-      if (request === catalogRequest.current) setAntigravityLoading(false);
+      if (request === catalogRequest.current) setLocalAntigravityLoading(false);
     }
   }
 
+  const defaultAntigravityModelId = antigravityCatalog?.defaultModelId || antigravityCatalog?.modelId || '';
+  const effectiveAntigravityModelId = antigravityModelId || defaultAntigravityModelId;
+  const selectedAntigravityModel = antigravityCatalog?.models?.find(value => value.id === effectiveAntigravityModelId) || null;
+  const antigravityModelUnavailable = Boolean(
+    antigravityCatalog?.models
+    && (antigravityModelId
+      ? !antigravityCatalog.models.some(value => value.id === antigravityModelId)
+      : antigravityCatalog.modelUnavailable)
+  );
+  const antigravityThinkingEntry = antigravityModelUnavailable
+    ? { thinkingLevels: [], thinkingLevel: '' }
+    : (Array.isArray(selectedAntigravityModel?.thinkingLevels)
+      ? { thinkingLevels: selectedAntigravityModel.thinkingLevels, thinkingLevel: selectedAntigravityModel.thinkingLevel || '' }
+      : (antigravityCatalog?.thinkingByModel && effectiveAntigravityModelId
+        && Object.hasOwn(antigravityCatalog.thinkingByModel, effectiveAntigravityModelId)
+        ? antigravityCatalog.thinkingByModel[effectiveAntigravityModelId]
+        : (antigravityCatalog?.models && (!antigravityModelId || antigravityCatalog.modelId === antigravityModelId)
+          ? { thinkingLevels: antigravityCatalog.thinkingLevels || [], thinkingLevel: antigravityCatalog.thinkingLevel || '' }
+          : null)));
+
   function chooseAntigravityModel(id) {
-    if (id === antigravityModelId) return;
+    if (id === effectiveAntigravityModelId) return;
     selectAntigravityModel(id);
-    void refreshAntigravityCatalog(id, true);
+    const targetId = id || defaultAntigravityModelId;
+    const targetModel = antigravityCatalog?.models?.find(value => value.id === targetId);
+    const hasCachedLevels = Boolean(
+      Array.isArray(targetModel?.thinkingLevels)
+      || (antigravityCatalog?.thinkingByModel
+        && targetId
+        && Object.hasOwn(antigravityCatalog.thinkingByModel, targetId))
+    );
+    if (!hasCachedLevels && antigravityCatalog?.models) {
+      void refreshAntigravityCatalog(id, { keepModels: true });
+    }
   }
 
-  const antigravityLevels = antigravityCatalog?.thinkingLevels || [];
-  const antigravityLevelLabel = level => effortLabels[level.id] ? effortLabel(t, level.id) : level.name;
-  const selectedAntigravityLevel = antigravityLevels.find(level => level.id === antigravityThinkingLevel)
-    || { id: antigravityThinkingLevel, name: antigravityThinkingLevel };
-  const currentAntigravityLevel = antigravityLevels.find(level => level.id === antigravityCatalog?.thinkingLevel);
-  const defaultAntigravityModel = antigravityCatalog?.models?.find(value =>
-    value.id === (antigravityCatalog.defaultModelId || antigravityCatalog.modelId));
+  const antigravityLevels = antigravityThinkingEntry?.thinkingLevels || [];
+  const antigravityLevelLabel = level => level?.name || level?.id || '';
+  const effectiveAntigravityThinkingLevel = antigravityThinkingLevel || antigravityThinkingEntry?.thinkingLevel || '';
+  const selectedAntigravityLevel = antigravityLevels.find(level => level.id === effectiveAntigravityThinkingLevel)
+    || { id: effectiveAntigravityThinkingLevel, name: effectiveAntigravityThinkingLevel };
   const unavailableThinkingLevel = !!antigravityThinkingLevel
     && !antigravityLoading
     && !antigravityLevels.some(level => level.id === antigravityThinkingLevel);
@@ -493,53 +525,58 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
             onClick={() => {
               if (menu === 'models') setMenu(null);
               else if (isAntigravity(model)) {
+                const opening = menu !== 'antigravity-models';
                 toggle('antigravity-models');
-                if (menu !== 'antigravity-models') void refreshAntigravityCatalog(antigravityModelId);
+                if (opening && (!antigravityCatalog?.models || antigravityCatalog?.error)) {
+                  void refreshAntigravityCatalog(antigravityModelId);
+                }
               }
               else toggle(model ? 'reasoning' : 'models');
             }}>
             <span className="model-name">{model?.label || model?.model || t('选择模型', "Choose model")}</span>
             {isChatGptPlan(model) && <span className="effort-label">{t('ChatGPT 套餐', 'ChatGPT plan')}</span>}
-            {isAntigravity(model) && antigravityThinkingLevel && <span className="effort-label">
+            {isAntigravity(model) && effectiveAntigravityThinkingLevel && <span className="effort-label">
               {antigravityLevelLabel(selectedAntigravityLevel)}</span>}
             {!!levels.length && <span className="effort-label">{effortLabel(t, levels[tick])}</span>}<ChevronDown size={14}/>
           </button>
           {menu === 'antigravity-models' && <div className="popover model-menu right-menu" aria-label="Google Antigravity">
-            <button type="button" className="model-picker-link" onClick={() => setMenu('models')}>
-              {t('选择其他模型或 Agent', 'Choose another model or agent')}<ChevronRight size={15}/>
-            </button>
-            {antigravityCatalog?.models && !antigravityLoading && antigravityCatalog.modelUnavailable &&
+            <div className="antigravity-menu-head">
+              <button type="button" className="model-picker-link" onClick={() => setMenu('models')}>
+                {t('选择其他模型或 Agent', 'Choose another model or agent')}<ChevronRight size={15}/>
+              </button>
+              {loadAntigravityModels && <button type="button" className="icon-button antigravity-refresh"
+                disabled={antigravityLoading}
+                title={t('刷新模型与推理档位', 'Refresh models and reasoning levels')}
+                aria-label={t('刷新模型与推理档位', 'Refresh models and reasoning levels')}
+                onClick={() => void refreshAntigravityCatalog(antigravityModelId, { refresh: true })}>
+                <RotateCw size={14} className={antigravityLoading ? 'spin' : ''}/>
+              </button>}
+            </div>
+            {antigravityCatalog?.models && !antigravityLoading && antigravityModelUnavailable &&
               <div className="menu-empty" role="status">{t('先前选择的模型不可用，请重新选择模型。', 'The previously selected model is unavailable. Choose another model.')}</div>}
             {antigravityCatalog?.models && antigravityLoading &&
-              <div className="menu-empty" role="status">{t('正在加载该模型的推理档位…', 'Loading reasoning levels for this model…')}</div>}
-            {antigravityCatalog?.models && !antigravityLoading && !antigravityCatalog.modelUnavailable
+              <div className="menu-empty" role="status">{t('正在刷新 Antigravity 模型和推理档位…', 'Refreshing Antigravity models and reasoning levels…')}</div>}
+            {antigravityCatalog?.models && !antigravityLoading && !antigravityModelUnavailable
               && (antigravityLevels.length > 0 || antigravityThinkingLevel) &&
               <label className="antigravity-effort">
                 {t('推理强度', 'Reasoning level')}
-                <select value={antigravityThinkingLevel} onChange={event => selectAntigravityThinking(event.target.value)}>
-                  <option value="">{t('使用当前档位', 'Use current level')}
-                    {currentAntigravityLevel && ' · ' + antigravityLevelLabel(currentAntigravityLevel)}</option>
+                <select value={effectiveAntigravityThinkingLevel}
+                  onChange={event => selectAntigravityThinking(event.target.value)}>
                   {unavailableThinkingLevel && <option value={antigravityThinkingLevel} disabled>
-                    {t('先前选择的档位不可用', 'Previous level is unavailable')}</option>}
+                    {t('先前选择的档位不可用', 'Previous level is unavailable')} ({antigravityThinkingLevel})</option>}
                   {antigravityLevels.map(level => <option key={level.id} value={level.id}>{antigravityLevelLabel(level)}</option>)}
                 </select>
               </label>}
-            {antigravityCatalog?.models && !antigravityLoading && !antigravityCatalog.modelUnavailable
+            {antigravityCatalog?.models && !antigravityLoading && !antigravityModelUnavailable
               && !antigravityLevels.length && !antigravityThinkingLevel &&
               <div className="menu-empty">{t('推理强度由 Antigravity 决定。', 'Antigravity sets the reasoning level.')}</div>}
-            <button type="button" className="menu-row" aria-pressed={!antigravityModelId}
-              onClick={() => chooseAntigravityModel('')}>
-              <span className="menu-copy">{t('Antigravity 当前模型', 'Current Antigravity model')}
-                <small>{defaultAntigravityModel?.name}</small></span>
-              {!antigravityModelId && <Check size={17}/>}
-            </button>
             {antigravityCatalog?.models?.map(value => <button type="button" className="menu-row" key={value.id}
-              aria-pressed={antigravityModelId === value.id}
+              aria-pressed={effectiveAntigravityModelId === value.id}
               onClick={() => chooseAntigravityModel(value.id)}>
-              <span className="menu-copy">{value.name}</span>{antigravityModelId === value.id && <Check size={17}/>}
+              <span className="menu-copy">{value.name}</span>{effectiveAntigravityModelId === value.id && <Check size={17}/>}
             </button>)}
             {antigravityCatalog?.error && <div className="menu-empty" role="status">{antigravityCatalog.error}</div>}
-            {!antigravityCatalog && antigravityLoading && loadAntigravityModels && <div className="menu-empty" role="status">
+            {!antigravityCatalog?.models && antigravityLoading && loadAntigravityModels && <div className="menu-empty" role="status">
               {t('正在加载 Antigravity 模型和推理档位…', 'Loading Antigravity models and reasoning levels…')}
             </div>}
           </div>}

@@ -49,6 +49,12 @@ test('backend jar and packaged directory stay within size budgets', async () => 
       existsSync(path.join(release, 'resources', 'app', 'desktop', 'skill-importer.cjs')),
       true,
       'packaged app must include the skill importer module');
+    for (const file of ['antigravity.cjs', 'chatgpt-accounts.cjs', 'chatgpt-oauth.cjs']) {
+      assert.equal(
+        existsSync(path.join(release, 'resources', 'app', 'desktop', file)),
+        true,
+        `packaged app must include ${file}`);
+    }
     assert.equal(
       existsSync(path.join(release, 'resources', 'app', 'shared', 'resource-layout.cjs')),
       true,
@@ -96,7 +102,7 @@ test('backend answers a protocol ping within the startup budget', { timeout: 150
       pending.set(id, message => { clearTimeout(timer); resolve(message); });
       child.stdin.write(JSON.stringify({ id, method: 'ping', params: {} }) + '\n');
     });
-    assert.equal(response.result.version, '0.2.2');
+    assert.equal(response.result.version, '0.3.0');
     assert.ok(Date.now() - started < 8000, `backend did not answer within 8s: ${stderr}`);
   } finally {
     child.stdin.end();

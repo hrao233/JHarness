@@ -13,7 +13,7 @@ const WorktreesPanel = React.lazy(() => import('./WorktreesPanel.jsx'));
 const MaintenancePanel = React.lazy(() => import('./MaintenancePanel.jsx'));
 const CheckpointsPanel = React.lazy(() => import('./CheckpointsPanel.jsx'));
 const PluginsPanel = React.lazy(() => import('./PluginsPanel.jsx'));
-import ReviewPanel from './ReviewPanel.jsx';
+const ReviewPanel = React.lazy(() => import('./ReviewPanel.jsx'));
 
 const taskStatus = {
   queued: '排队中', running: '运行中', suspended: '等待审批',

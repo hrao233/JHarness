@@ -4,6 +4,8 @@ import {
   Keyboard, Minus, Pencil, Plus, RotateCcw, SlidersHorizontal, Sparkles, Trash2, X
 } from 'lucide-react';
 import { effortLabel, effortLabels } from './Composer.jsx';
+import ChatGptPlanSettings from './ChatGptPlanSettings.jsx';
+import { isChatGptPlan } from './model-connection.js';
 import {
   DARK_THEME_PRESETS, DEFAULT_APPEARANCE, LIGHT_THEME_PRESETS,
   applyAppearanceToDocument, computePaletteColors, resolveEffectiveMode
@@ -59,10 +61,15 @@ function permissionText(t, id) {
   return item ? t(...item.label) : id;
 }
 
+const modelOptionLabel = item => {
+  const base = item.label || item.model;
+  return isChatGptPlan(item) && item.accountLabel ? `${base} · ${item.accountLabel}` : base;
+};
+
 export default function SettingsDialog({
   api, t, errorText, appearance, onAppearance, initialTab, models, defaultModelId,
   auxModelId, selectedId, presets = [], defaultPresetId = 'builtin:standard',
-  close, onSave, onState, limit, onLimit, onSkillsChanged
+  close, onSave, onState, limit, onLimit, onSkillsChanged, openAntigravity
 }) {
   const initialSection = ['general', 'presets', 'models', 'agents', 'shortcuts'].includes(initialTab)
     ? initialTab : 'general';
@@ -254,7 +261,7 @@ export default function SettingsDialog({
 
   // Models state
   const [editingModel, setEditingModel] = useState(() => !models.length);
-  const [form, setForm] = useState(() => modelForm(models.find(value => value.id === selectedId), defaultModelId));
+  const [form, setForm] = useState(() => modelForm(models.find(value => value.id === selectedId && !isChatGptPlan(value)), defaultModelId));
   const [showKey, setShowKey] = useState(false);
   const [status, setStatus] = useState('');
   const [failed, setFailed] = useState(false);
@@ -468,7 +475,7 @@ export default function SettingsDialog({
         </nav>
         <div className="settings-nav-footer">
           <span>JHarness</span>
-          <span>v0.2.2</span>
+          <span>v0.3.0</span>
         </div>
       </aside>
 
@@ -801,7 +808,7 @@ export default function SettingsDialog({
                         onChange={event => setEditingPreset(prev => ({ ...prev, modelId: event.target.value }))}>
                         <option value="">{t('跟随全局默认模型', 'Follow default model')}</option>
                         {models.map(item => (
-                          <option key={item.id} value={item.id}>{item.model}</option>
+                          <option key={item.id} value={item.id}>{modelOptionLabel(item)}</option>
                         ))}
                       </select>
                     </label>
@@ -941,20 +948,23 @@ export default function SettingsDialog({
               {models.length > 0 && <div className="settings-card">
                 {models.map(item => {
                   const isDefault = item.id === defaultModelId;
+                  const chatGpt = isChatGptPlan(item);
                   return <div key={item.id} className="model-row">
                     <div className="model-row-info">
                       <div className="model-row-title">
-                        <strong>{item.model}</strong>
+                        <strong>{item.label || item.model}</strong>
                         {isDefault && <span className="preset-badge">{t('默认', 'Default')}</span>}
-                        {!item.hasKey && <span className="preset-tag">{t('未设置 Key', 'Missing key')}</span>}
+                        {chatGpt && !item.connected && <span className="preset-tag">{t('需重新登录', 'Sign-in needed')}</span>}
+                        {!chatGpt && !item.hasKey && <span className="preset-tag">{t('未设置 Key', 'Missing key')}</span>}
                       </div>
-                      <small>{item.provider === 'deepseek' ? t('DeepSeek 官方', 'DeepSeek official') : item.baseUrl}</small>
+                      <small>{chatGpt ? [t('ChatGPT 套餐', 'ChatGPT plan'), item.accountLabel].filter(Boolean).join(' · ')
+                        : item.provider === 'deepseek' ? t('DeepSeek 官方', 'DeepSeek official') : item.baseUrl}</small>
                     </div>
                     <div className="model-row-actions">
                       {!isDefault && <button type="button" className="secondary" disabled={busy}
                         onClick={() => setModelDefault(item.id)}>{t('设为默认', 'Set default')}</button>}
-                      <button type="button" className="secondary" disabled={busy}
-                        onClick={() => startEditModel(item)}><Pencil size={13}/>{t('编辑', 'Edit')}</button>
+                      {!chatGpt && <button type="button" className="secondary" disabled={busy}
+                        onClick={() => startEditModel(item)}><Pencil size={13}/>{t('编辑', 'Edit')}</button>}
                       <button type="button" className="secondary" disabled={busy}
                         aria-label={t('删除模型 ', 'Delete model ') + item.model}
                         onClick={() => removeModel(item.id)}><Trash2 size={13}/></button>
@@ -963,6 +973,17 @@ export default function SettingsDialog({
                 })}
               </div>}
             </section>
+
+            {api.chatGptAccounts && <ChatGptPlanSettings api={api} t={t} errorText={errorText}
+              onState={onState} onSave={next => { onSave(next); setEditingModel(false); }}/>}
+            {api.antigravityOpen && <section className="settings-section">
+              <div className="settings-section-head">
+                <h3>{t('Gemini · Google Antigravity', 'Gemini · Google Antigravity')}</h3>
+                <button type="button" className="secondary" disabled={!openAntigravity}
+                  onClick={openAntigravity}>{t('管理 Google 登录', 'Manage Google sign-in')}</button>
+              </div>
+              <p className="settings-section-desc">{t('从新会话的输入区选择 Google Antigravity，然后直接发送消息。', 'Select Google Antigravity in a new chat and send a message from the composer.')}</p>
+            </section>}
 
             {editingModel && <section className="settings-section">
               <div className="settings-section-head">
@@ -1090,7 +1111,7 @@ export default function SettingsDialog({
                       disabled={auxBusy || busy} onChange={event => changeAuxModel(event.target.value)}>
                       <option value="">{t('沿用当前模型策略', 'Use current model')}</option>
                       {models.map(item => (
-                        <option key={item.id} value={item.id}>{item.model}</option>
+                        <option key={item.id} value={item.id}>{modelOptionLabel(item)}</option>
                       ))}
                     </select>
                   </div>

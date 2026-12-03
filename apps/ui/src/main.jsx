@@ -6,7 +6,9 @@ import { Conversation, applyReviewEvent, applySubagentEvent, clearInterruptedDra
 import { Navigation, NavigationPanel, inspectorTools } from './Navigation.jsx';
 import { MemoryPanel } from './MemoryPanel.jsx';
 import { DEFAULT_APPEARANCE, applyAppearanceToDocument } from './theme.js';
+import { antigravityAgent, canUseModel, chatGptUsageUrl, isAntigravity, isChatGptPlan } from './model-connection.js';
 const SettingsDialog = lazy(() => import('./SettingsDialog.jsx'));
+const AntigravityDialog = lazy(() => import('./AntigravityDialog.jsx'));
 import { translator } from './locale.js';
 import { ErrorBoundary } from './ErrorBoundary.jsx';
 import { TokenUsage, addTokenUsage } from './TokenUsage.jsx';
@@ -93,6 +95,7 @@ function App() {
   const usageRequest = useRef(0);
   const [notice, setNotice] = useState('');
   const [showSettings, setShowSettings] = useState(null);
+  const [showAntigravity, setShowAntigravity] = useState(false);
   const appearance = { ...defaultAppearance, ...(data.appearance || {}) };
   const presets = Array.isArray(data.presets) ? data.presets : [];
   const defaultPresetId = data.defaultPresetId || 'builtin:standard';
@@ -133,7 +136,11 @@ function App() {
   const projects = data.projects.slice().sort((a, b) =>
     Number(b.isDefault === true) - Number(a.isDefault === true));
   const defaultOnly = !data.projects.some(value => value.isDefault !== true);
-  const model = data.models.find(value => value.id === (modelId || data.defaultModelId));
+  const models = api.antigravityOpen ? [...data.models, antigravityAgent] : data.models;
+  const model = models.find(value => value.id === (modelId || data.defaultModelId));
+  const [antigravityModelId, setAntigravityModelId] = useState('');
+  const [antigravityThinkingLevel, setAntigravityThinkingLevel] = useState('');
+  const externalAgent = isAntigravity(model);
   const effectiveEffort = model?.effortLevels?.includes(effort) ? effort : model?.initialEffort || '';
   const effectiveFast = !!model?.fastTier && fast;
   const recent = data.projects.flatMap(p => p.sessions.filter(s => s.updatedAt).map(s => ({ p, s })))
@@ -300,6 +307,8 @@ function App() {
     setJump(null);
     setNotice('');
     setTask(null);
+    setAntigravityModelId(s?.antigravityModelId || '');
+    setAntigravityThinkingLevel(s?.antigravityThinkingLevel || '');
     setTaskError('');
     setTaskPending(false);
     setCancelingTask(false);
@@ -651,11 +660,11 @@ function App() {
     const text = draft.trim() || (parts.length ? '请查看附加内容。' : '');
     if (!text || rerunLock.current || loading) return;
     if (!running.current && (task || taskPending || taskError)) return;
-    if (!model?.hasKey) return setShowSettings('models');
+    if (!canUseModel(model)) return setShowSettings('models');
     if (!project) return openProject();
     setNotice('');
     if (running.current) {
-      if (running.current.submitting || running.current.stopRequested || !session || steering.current) return;
+      if (running.current.externalAgent || running.current.submitting || running.current.stopRequested || !session || steering.current) return;
       const { id, selection: target } = running.current;
       steering.current = true;
       try {
@@ -676,7 +685,7 @@ function App() {
     let target = session;
     setDraft('');
     const id = crypto.randomUUID();
-    const reservation = { id, selection: selection.current, submitting: true };
+    const reservation = { id, selection: selection.current, submitting: true, externalAgent };
     running.current = reservation;
     setStarting(true);
     setRun(id);
@@ -690,7 +699,8 @@ function App() {
       const labels = parts.map(part => part.label);
       const display = text + (labels.length ? '\n\n' + labels.join(' · ') : '');
       setItems(previous => [...previous, { id, role: 'user', text: display, runId: id }]);
-      await api.chat(project.id, target.id, text, id, { modelId, effort: effectiveEffort, fast: effectiveFast, permission: perm, durable, parts, presetId });
+      await api.chat(project.id, target.id, text, id, { modelId, antigravityModelId, antigravityThinkingLevel,
+        effort: effectiveEffort, fast: effectiveFast, permission: perm, durable: !externalAgent && durable, parts, presetId });
     } catch (error) {
       if (running.current?.id === id) {
         running.current = null;
@@ -708,6 +718,8 @@ function App() {
     setJump({ turn: 'latest' });
     setParts([]);
     setModelId(modelId);
+    setAntigravityModelId(antigravityModelId);
+    setAntigravityThinkingLevel(antigravityThinkingLevel);
     setEffort(effectiveEffort);
     setFast(effectiveFast);
     setPerm(perm);
@@ -722,7 +734,12 @@ function App() {
     const target = selection.current;
     if (!text || !running.current || !durable || parts.length || loading
       || !target?.session || !project) return;
-    if (!model?.hasKey) return setShowSettings('models');
+    if (!canUseModel(model)) return setShowSettings('models');
+    if (isAntigravity(model)) {
+      setNotice(t('可续跑任务仅支持常规模型。请先在输入区切换回已配置的模型后再继续。',
+        'Resumable tasks require a regular model. Switch back to a configured model in the composer to continue.'));
+      return;
+    }
     const id = crypto.randomUUID();
     setNotice('');
     try {
@@ -812,7 +829,12 @@ function App() {
     const target = selection.current;
     if (!target?.session || !pending || running.current || cancelRequest.current === target) return;
     if (pending.uncertain && !Object.keys(outcomes).length) return;
-    if (!model?.hasKey) return setShowSettings('models');
+    if (!canUseModel(model)) return setShowSettings('models');
+    if (isAntigravity(model)) {
+      setNotice(t('可续跑任务仅支持常规模型。请先在输入区切换回已配置的模型后再继续。',
+        'Resumable tasks require a regular model. Switch back to a configured model in the composer to continue.'));
+      return;
+    }
     const id = crypto.randomUUID();
     const reservation = { id, selection: target, submitting: true, resumed: true, turnId: pending.turnId };
     running.current = reservation;
@@ -1045,19 +1067,33 @@ function App() {
           <button type="button" onClick={() => loadTask(selection.current)}>{t('重试', "Retry")}</button></div>}
         {project && <InterruptedApprovals key={project.id} projectId={project.id} api={api} errorText={errText}/>}
         {notice && <div className="notice" role="alert"><CircleHelp size={16}/>{notice}
+          {isChatGptPlan(model) && /ChatGPT.*(?:用量|额度|受限)/.test(notice) && <button type="button"
+            onClick={() => api.openExternalUrl(chatGptUsageUrl).catch(error => setNotice(errText(error)))}>
+            {t('管理用量', 'Manage usage')}
+          </button>}
           <button aria-label={t('关闭提示', "Dismiss notice")} onClick={() => setNotice('')}><X size={15}/></button></div>}
         <Composer t={t} draft={draft} setDraft={setDraft} project={project} loading={loading}
           sendBlocked={!!rerunning || !!task || taskPending || !!taskError} run={run} send={send} stop={stop}
-          canSteer={!!run && !starting} queueTask={durable ? queueTask : null} changingPermission={starting}
+          canSteer={!!run && !starting && !externalAgent} queueTask={durable && !externalAgent ? queueTask : null} changingPermission={starting}
           parts={parts} remove={part => setParts(previous => previous.filter(value => value !== part))}
           attach={attach} pasteImage={pasteImage} dropFiles={dropFiles} loadProjectFiles={loadProjectFiles}
           availableParts={availableParts} loadParts={loadParts} loadMentionResources={loadMentionResources}
           addPart={part => appendParts([part])}
-          permission={perm} setPermission={changePermission} durable={durable} setDurable={setDurable} models={data.models} modelId={modelId} model={model}
+          permission={perm} setPermission={changePermission} durable={durable} setDurable={externalAgent ? null : setDurable}
+          models={models} modelId={modelId} model={model}
+          loadAntigravityModels={api.antigravityModels && project ? id => api.antigravityModels(project.id, session?.id, id) : null}
+          antigravityModelId={antigravityModelId} selectAntigravityModel={id => {
+            setAntigravityModelId(id);
+            setAntigravityThinkingLevel('');
+          }}
+          antigravityThinkingLevel={antigravityThinkingLevel} selectAntigravityThinking={setAntigravityThinkingLevel}
+          errorText={errText}
+          sessionId={session?.id}
           defaultModelId={data.defaultModelId} effort={effectiveEffort} setEffort={setEffort} fast={effectiveFast} setFast={setFast}
           sendKey={appearance.sendKey} busyBehavior={appearance.busyBehavior}
-          presets={presets} presetId={presetId} selectPreset={applyPresetChoice} openPresetSettings={() => setShowSettings('presets')}
-          selectModel={id => { setModelId(id); setEffort(''); setFast(false); }} settings={() => setShowSettings('models')}/>
+          presets={presets} presetId={presetId} selectPreset={externalAgent ? null : applyPresetChoice} openPresetSettings={() => setShowSettings('presets')}
+          selectModel={id => { setModelId(id); setEffort(''); setFast(false); }} settings={() => setShowSettings('models')}
+          openExternal={url => api.openExternalUrl(url).catch(error => setNotice(errText(error)))}/>
         <TokenUsage usage={usage?.target === selected ? usage : null} t={t}/>
       </div></div>
     </main>
@@ -1072,12 +1108,15 @@ function App() {
       copy={copy} addPart={part => appendParts([part])} busy={!!run} api={api} errorText={errText}
       onPartsChanged={() => { setAvailableParts(null); void loadParts(); }}
       onWorktreesChanged={worktreesChanged} openWorktree={target => select(target, target.sessions[0])}/>}
+    {showAntigravity && project && <Suspense fallback={null}><AntigravityDialog api={api} project={project}
+      t={t} errorText={errText} close={() => setShowAntigravity(false)}/></Suspense>}
     {showSettings && <Suspense fallback={null}><SettingsDialog api={api} t={t} errorText={errText} initialTab={showSettings}
       appearance={appearance} onAppearance={next => setData(state => ({ ...state, appearance: next }))}
       onSkillsChanged={() => { setAvailableParts(null); void loadParts(); }}
       limit={data.subagentLimit || 4} onLimit={state => setData(state)} onState={state => setData(state)}
       models={data.models} defaultModelId={data.defaultModelId} auxModelId={data.auxModelId} selectedId={model?.id}
       presets={presets} defaultPresetId={defaultPresetId}
+      openAntigravity={project && api.antigravityOpen ? () => { setShowSettings(null); setShowAntigravity(true); } : null}
       close={() => setShowSettings(null)} onSave={({ savedModelId, ...state }) => {
         setData(state);
         setModelId(savedModelId);

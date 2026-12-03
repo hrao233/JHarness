@@ -1,13 +1,13 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { EventEmitter } = require('node:events');
+const { EventEmitter, once } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { mkdtemp, rm } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { createBackendClient } = require('../electron/backend-client.cjs');
 
-async function fixture(t) {
+async function fixture(t, overrides = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), 'jharness-client-'));
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough()
@@ -18,7 +18,7 @@ async function fixture(t) {
     app: { isPackaged: false, getPath: () => directory }, spawn: () => child,
     getWin: () => null, getBrowserPanes: () => ({ event() {} }),
     observeAutomationEvent() {}, activeRuns: new Set(), isQuitting: () => true,
-    logger: () => ({ error() {} })
+    logger: () => ({ error() {} }), ...overrides
   });
   client.startBackend(directory);
   t.after(async () => {
@@ -62,4 +62,22 @@ test('ordinary RPCs keep their short timeout and backend exit rejects pending re
   const exited = assert.rejects(client.call('rerunCommand'), /Java 后端已退出/);
   child.emit('exit', 1);
   await exited;
+});
+
+test('subscription credentials return on the private pipe and never become renderer events', { timeout: 3000 }, async t => {
+  const { child, requests } = await fixture(t, {
+    isQuitting: () => false,
+    chatGptAccess: async account => {
+      assert.equal(account, 'fake-account');
+      return { access: 'fake-test-access', proxy: 'localhost:8080' };
+    },
+    getWin: () => null,
+    getBrowserPanes: () => ({ event: () => assert.fail('Host request reached renderer') })
+  });
+  const reply = once(child.stdin, 'data');
+  child.stdout.write(JSON.stringify({ hostRequest: 'chatGptAccess', id: 'private-request', accountId: 'fake-account' }) + '\n');
+  await reply;
+  assert.deepEqual(requests, [
+    { method: 'hostCredentials', params: { id: 'private-request', access: 'fake-test-access', proxy: 'localhost:8080' } }
+  ]);
 });

@@ -4,8 +4,10 @@ const { finished } = require('node:stream/promises');
 const { existsSync } = require('node:fs');
 const { randomUUID } = require('node:crypto');
 const { BackendStderr } = require('./backend-stderr.cjs');
+const { ChatGptError } = require('./chatgpt-oauth.cjs');
 
-function createBackendClient({ app, spawn, getWin, getBrowserPanes, observeAutomationEvent, activeRuns, isQuitting, logger }) {
+function createBackendClient({ app, spawn, getWin, getBrowserPanes, observeAutomationEvent, activeRuns, isQuitting, logger,
+    chatGptAccess }) {
   let backend;
   let backendLogFlushed;
   const pending = new Map();
@@ -19,9 +21,24 @@ function startBackend(directory) {
   backend = spawn(existsSync(java) ? java : 'java', ['-Dfile.encoding=UTF-8', '-jar', jar, directory],
     { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
       env: runtimeEnvironment(resourceLayout(root, path.dirname(directory))) });
+  const child = backend;
   createInterface({ input: backend.stdout }).on('line', line => {
     let message;
     try { message = JSON.parse(line); } catch { return; }
+    if (message.hostRequest === 'chatGptAccess') {
+      if (typeof message.id !== 'string' || typeof message.accountId !== 'string') return;
+      const reply = params => {
+        if (backend === child && child.stdin.writable && !isQuitting()) {
+          child.stdin.write(JSON.stringify({ method: 'hostCredentials', params: { id: message.id, ...params } }) + '\n');
+        }
+      };
+      Promise.resolve().then(() => chatGptAccess(message.accountId)).then(
+        reply,
+        error => reply({ error: error instanceof ChatGptError
+          ? error.message : '无法读取 ChatGPT 账号，请在模型设置检查登录状态。' })
+      );
+      return;
+    }
     if (message.event) {
       getBrowserPanes().event(message);
       void observeAutomationEvent(message);
@@ -41,7 +58,6 @@ function startBackend(directory) {
   backend.stderr.once('error', () => diagnostics.end());
   backend.stderr.pipe(diagnostics);
   backend.stdin.on('error', () => {});
-  const child = backend;
   function fail(reason) {
     if (backend !== child) return;
     backend = undefined;

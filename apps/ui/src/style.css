@@ -283,6 +283,11 @@ h1{margin:0;font-weight:650;letter-spacing:-.045em;font-size:30px}
 .full-access-dialog h2{display:flex;align-items:center;gap:10px;font-size:20px;margin:0}
 .full-access-dialog svg{flex:none}
 .full-access-dialog p{margin:12px 0 0}
+.dialog.antigravity-dialog{width:min(720px,calc(100vw - 30px));padding:20px}
+.antigravity-dialog[open]{display:grid;gap:12px}
+.antigravity-dialog h2{font-size:20px;margin:0}
+.antigravity-effort{display:grid;gap:5px;padding:7px 9px;font-size:12px;color:var(--text-soft)}
+.antigravity-effort select{width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:7px;background:var(--surface-2);color:var(--text);font:inherit}
 #full-access-risk{padding:10px 12px;border-radius:8px;background:light-dark(#fdf0eb, #3a3026);color:light-dark(#873427, #f4b1b5)}
 .confirm-full-access{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:8px;background:light-dark(#fbe1df, #402c30);color:light-dark(#951f20, #f4b1b5);font-weight:600}
 .confirm-full-access:hover{background:light-dark(#f7ceca, #402c30)}

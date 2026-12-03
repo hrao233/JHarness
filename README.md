@@ -6,7 +6,11 @@ Windows 本地项目助手。桌面窗口由 Electron 和 React 提供，Java �
 
 ## 使用
 
-双击 `release/win-unpacked/JHarness.exe`。在「设置」填写 API Key 并测试连接。DeepSeek 官方预填 `deepseek-flash`。自定义 OpenAI 兼容接口需要填写 Base URL（例如 `https://example.com/v1`）和模型 ID。
+双击 `release/win-unpacked/JHarness.exe`。在「设置 → 模型」中可按三种方式接入模型：
+
+- **API Key 模型**：填写 DeepSeek 官方（预填 `deepseek-flash`）或任意 OpenAI 兼容接口的 Base URL（例如 `https://example.com/v1`、Google AI Studio 的 `https://generativelanguage.googleapis.com/v1beta/openai/`）和模型 ID 并测试连接。
+- **ChatGPT 套餐**：在「ChatGPT 套餐」区域通过系统浏览器完成 OAuth 授权、加载可用订阅模型并保存（凭证由 Windows DPAPI 在本机加密保存，仅用于桌面手动发起的任务，定时自动任务仍使用 API Key 模型）。
+- **Gemini · Google Antigravity**：本机安装官方 Antigravity CLI（`agy`）后，可在「设置 → 模型 → Gemini · Google Antigravity」管理 Google 登录，并在聊天输入区直接切换为 `Google Antigravity` 选择模型与推理档位。
 
 打开本机项目目录，发送「读一下 README，解释项目结构」。点击工具记录查看参数与结果。关闭窗口后再次打开，可以从侧栏打开已保存的会话。聊天时，用户输入和 Agent 读取的相关文本会发送给配置的模型服务。
 
@@ -70,7 +74,7 @@ Agent 可以浏览目录、按名称查找、读取、编辑和新建项目内�
 
 ### 项目工具与记忆
 
-输入框上方持续显示当前会话累计 Token、输入、输出和缓存命中数量；对话结束后保留，重开会话时从日志恢复。
+输入框下方持续显示当前会话累计 Token、输入、输出和缓存命中数量；对话结束后保留，重开会话时从日志恢复。
 缓存命中百分比按 `缓存命中 Token / 输入 Token × 100%` 计算，输入为零时显示 `—`。用量以模型返回并写入会话日志的数据为准。
 
 - `search_text` 搜索项目文本并返回路径、行号、扫描和跳过数量。单文件上限 8 MiB，每次搜索最多读取 64 MiB、检查 3000 个候选文件、遍历 32 层、返回 40 条命中。触及上限时可用 `path` 缩小到源码目录或单个文件继续搜索。`todo_write` 使用 AgentScope Core 的任务状态记录待办。`load_skill_through_path` 读取全局或项目 Skill 的说明和资源。
@@ -151,7 +155,7 @@ description: 检查 Java 代码的正确性、异常处理和测试覆盖，在�
 3. 确认选中项出现在输入框附件中。自动按需加载时，对话中的 `load_skill_through_path` 工具记录可用于核对实际读取。
 4. 修改或新增 Skill 后，在上一轮结束后发送新消息；已经运行的任务继续使用其现有运行时。
 
-如果希望所有项目都能使用，推荐直接在 **「Skills 与插件」** 或 **「设置 → 通用」** 点击 **「导入技能 (ZIP)」** / **「导入技能 (文件夹)」**（默认打开系统下载目录，会自动识别并剥离多余外层目录、校验 `SKILL.md` 并在重名时提示确认）；也可以点击「打开我的技能文件夹」手动放入。
+如果希望所有项目都能使用，推荐直接在 **「Skills 与插件」** 或 **「设置 → 子代理与技能」** 点击 **「导入技能」** 下拉菜单，选择从 ZIP 压缩包或文件夹导入（默认打开系统下载目录，会自动识别并剥离多余外层目录、校验 `SKILL.md` 并在重名时提示确认）；也可以点击「打开我的技能文件夹」手动放入。
 Windows 默认位置是 `%APPDATA%\JHarness\workspaces\skills\java-review\SKILL.md`；自定义数据目录时以应用打开的目录为准。应用升级不会覆盖此目录。
 
 加载规则：
@@ -240,6 +244,10 @@ npm run test:packaged-recovery
 
 `npm run package:win` 还会隐藏启动打包后的 Electron 应用，等待 React 渲染完成后检查页面文本，避免生成只因路径错误而白屏的 EXE。实际可用产物位于 `release/win-unpacked/JHarness.exe`。
 
-Windows 便携包包含 [版本说明](docs/releases/0.2.2.md)和逐文件 SHA-256 清单。清单记录构建时的 Git 提交和工作区状态；校验会检查包内文件是否有缺失、多出或变化。用 `npm run verify:release` 校验本地包，下载 CI 构建并解压后可用 `npm run verify:release -- <解压目录>` 校验。
+Windows 便携包包含 [版本说明](docs/releases/0.3.0.md)和逐文件 SHA-256 清单。清单记录构建时的 Git 提交和工作区状态；校验会检查包内文件是否有缺失、多出或变化。用 `npm run verify:release` 校验本地包，下载 CI 构建并解压后可用 `npm run verify:release -- <解压目录>` 校验。
 
 [产品成熟度路线图](docs/roadmap/jharness.md)列出了当前状态、后续阶段和每阶段的验收场景。[迁移进度](docs/progress/agentscope-lite.md)记录 AgentScope Lite 的迁移结果与验证。[架构](docs/architecture/agentscope-lite.md)、[设计决策](docs/decisions/)和[调研](docs/research/harness-landscape.md)提供技术背景。
+
+## 许可证
+
+JHarness 原创源码基于 [MIT License](LICENSE) 开源。仓库及 Windows 便携包内集成的第三方开源组件（包括 AgentScope Java、内置技能、Electron、Java 运行时、嵌入式 Python 与 LibreOffice）各自遵循其原始许可，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

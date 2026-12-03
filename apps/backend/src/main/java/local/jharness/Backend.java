@@ -22,6 +22,11 @@ import io.agentscope.core.model.ModelCreationContext;
 import io.agentscope.core.model.ModelRegistry;
 import io.agentscope.core.session.SessionViews;
 import io.agentscope.core.session.SessionRecovery;
+import io.agentscope.core.session.SessionEvent;
+import io.agentscope.core.session.SessionLog;
+import io.agentscope.core.session.SessionProjection;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.util.JsonUtils;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -57,6 +62,8 @@ import local.jharness.agent.SessionArchive;
 import local.jharness.agent.TaskReportStore;
 import local.jharness.mcp.McpServerManager;
 import local.jharness.memory.ProjectMemory;
+import local.jharness.model.ChatGptCredentials;
+import local.jharness.model.ChatGptPlanModel;
 import local.jharness.plugin.ExternalPluginManager;
 import local.jharness.search.SessionSearchIndex;
 
@@ -65,6 +72,7 @@ public final class Backend {
 
     private final ObjectMapper json = new ObjectMapper();
     private final PrintStream protocol;
+    private final ChatGptCredentials chatGptCredentials = new ChatGptCredentials(this::send);
     private final Object executionLock = new Object();
 
     /**
@@ -144,6 +152,7 @@ public final class Backend {
                 }
                 try {
                     switch (request.path("method").asText()) {
+                        case "hostCredentials" -> chatGptCredentials.receive(request.path("params"));
                         case "stop" -> stops.execute(() -> handle(request));
                         // Approval and live-turn controls must bypass blocking search/test/rerun requests.
                         case "approve", "steer", "changePermission" -> controls.execute(() -> handle(request));
@@ -217,9 +226,11 @@ public final class Backend {
                 case "browserNavigate", "browserControl" -> browsers.control(identifier(params,"projectId"),
                         request.path("method").asText().equals("browserNavigate") ? "navigate" : required(params,"action"),
                         params.path("url").asText());
-                case "ping" -> Map.of("version", "0.2.2");
+                case "ping" -> Map.of("version", "0.3.0");
                 case "testModel" -> testModel(params);
                 case "history" -> history(params);
+                case "antigravityContext" -> antigravityContext(params);
+                case "recordAntigravityTurn" -> recordAntigravityTurn(params);
                 case "memoryList" -> {
                     try (var memory = projectMemory(params)) {
                         yield memory.list(memoryContext());
@@ -331,10 +342,14 @@ public final class Backend {
         var message = Msg.builder().role(MsgRole.USER)
                 .content(TextBlock.builder().text("Reply with OK.").build()).build();
         Model model = model(params);
-        boolean received = model.stream(List.of(message), List.of(),
-                        GenerateOptions.builder().build())
+        var stream = model.stream(List.of(message), List.of(), GenerateOptions.builder().build());
+        if (model instanceof ChatGptPlanModel) {
+            // Verify the terminal event as well as the text.
+            stream = stream.collectList().flatMapMany(reactor.core.publisher.Flux::fromIterable);
+        }
+        boolean received = Boolean.TRUE.equals(stream
                 .any(chunk -> chunk.getContent().stream().anyMatch(TextBlock.class::isInstance))
-                .block(Duration.ofSeconds(25));
+                .block(Duration.ofSeconds(25)));
         if (!received) {
             throw new IllegalStateException("模型没有返回内容。");
         }
@@ -345,6 +360,124 @@ public final class Backend {
         var context = context(params);
         var log = ConversationRuntime.openSession(workspace(params), context);
         return visibleHistory(SessionViews.transcript(log), SessionViews.interruptedDrafts(log));
+    }
+
+    private List<Map<String, String>> antigravityContext(JsonNode params) throws Exception {
+        var log = ConversationRuntime.openSession(workspace(params), context(params));
+        var transcript = SessionViews.transcript(log);
+        List<ChatMessage> messages = visibleHistory(transcript);
+        int start = 0;
+        if (params.path("resume").asBoolean()) {
+            var lastByRun = new LinkedHashMap<String, String>();
+            String boundary = null;
+            for (var event : log.scan(0, transcript.asOfSeq())) {
+                String runId = event.executionRunId();
+                if (isAntigravityStart(event)) lastByRun.put(runId, runId);
+                if (!lastByRun.containsKey(runId)) continue;
+                if (event.type().equals("message/assistant")) {
+                    Msg message = JsonUtils.getJsonCodec().convertValue(event.data().get("message"), Msg.class);
+                    lastByRun.put(runId, message.getId());
+                }
+                if (event.type().equals("run/end")) {
+                    String messageId = lastByRun.remove(runId);
+                    if (!"failed".equals(event.data().get("reason"))) boundary = messageId;
+                }
+            }
+            for (int i = messages.size() - 1; boundary != null && i >= 0; i--) {
+                if (boundary.equals(messages.get(i).id())) { start = i + 1; break; }
+            }
+        }
+        // ACP already owns its original context. Hand off only recent visible conversation text.
+        var result = new ArrayList<Map<String, String>>();
+        int remaining = 48_000;
+        for (int i = messages.size() - 1; i >= start && remaining > 0; i--) {
+            var message = messages.get(i);
+            String text = message.text();
+            if (text.length() > remaining) text = "… " + text.substring(text.length() - remaining);
+            result.add(Map.of("role", message.role(), "text", text));
+            remaining -= text.length() + 40;
+        }
+        java.util.Collections.reverse(result);
+        return result;
+    }
+
+    private static boolean isAntigravityStart(SessionEvent event) {
+        return event.type().equals("run/start") && "antigravity".equals(event.data().get("agent"));
+    }
+
+    /** Restores the provider-neutral messages recorded after the last native state checkpoint. */
+    private static void importAntigravityMessages(SessionLog log, String sessionId) {
+        long head = log.head().seq();
+        var externalRuns = new HashSet<String>();
+        var messages = new ArrayList<Msg>();
+        for (var event : log.scan(0, head)) {
+            switch (event.type()) {
+                case "state/checkpoint", "migration/baseline", "state/restored" -> messages.clear();
+                case "run/start" -> { if (isAntigravityStart(event)) externalRuns.add(event.executionRunId()); }
+                case "run/end" -> externalRuns.remove(event.executionRunId());
+                case "message/user", "message/assistant" -> {
+                    if (externalRuns.contains(event.executionRunId())) messages.add(JsonUtils.getJsonCodec()
+                            .convertValue(event.data().get("message"), Msg.class));
+                }
+                default -> { }
+            }
+        }
+        if (messages.isEmpty()) return;
+        String writerId = "antigravity-handoff:" + UUID.randomUUID();
+        var writer = log.acquire(writerId, Duration.ofSeconds(15));
+        try {
+            var projection = SessionProjection.read(log);
+            if (projection.asOfSeq() != head) throw new IllegalStateException("会话刚刚更新，请重新发送消息。");
+            if (!projection.uncertainToolCalls().isEmpty())
+                throw new IllegalStateException("请先核对会话中未完成的工具操作。");
+            var state = projection.restore();
+            if (state == null) state = AgentState.builder().sessionId(sessionId).build();
+            state.contextMutable().addAll(messages);
+            var event = new SessionEvent(1, UUID.randomUUID().toString(), head + 1, System.currentTimeMillis(),
+                    "state/checkpoint", null, null, true,
+                    JsonUtils.getJsonCodec().toJson(Map.of("stateJson", state.toJson(), "reason", "antigravity_handoff")));
+            log.commit(writer, writerId, head, List.of(event));
+        } finally {
+            log.release(writer);
+        }
+    }
+
+    private boolean recordAntigravityTurn(JsonNode params) throws Exception {
+        String runId = identifier(params, "runId");
+        String replyId = identifier(params, "replyId");
+        String message = required(params, "message");
+        String reply = params.path("text").asText("");
+        String reason = required(params, "status");
+        var log = ConversationRuntime.openSession(workspace(params), context(params));
+        var writer = log.acquire("antigravity:" + runId, Duration.ofSeconds(15));
+        try {
+            long head = log.head().seq();
+            for (var event : log.scan(0, head)) {
+                if (runId.equals(event.executionRunId())) return true;
+            }
+            long now = System.currentTimeMillis();
+            String status = "end_turn".equals(reason) ? "completed" : "cancelled";
+            var outcome = Map.of("status", status, "reason", reason);
+            var events = new ArrayList<SessionEvent>();
+            events.add(antigravityEvent(runId, head + 1, now, "run/start", Map.of("agent", "antigravity")));
+            var user = Msg.builder().id(runId).role(MsgRole.USER).textContent(message).build();
+            events.add(antigravityEvent(runId, head + 2, now, "message/user", Map.of("message", user)));
+            if (!reply.isBlank()) {
+                var assistant = Msg.builder().id(replyId).role(MsgRole.ASSISTANT).textContent(reply).build();
+                events.add(antigravityEvent(runId, head + 3, now, "message/assistant", Map.of("message", assistant)));
+            }
+            events.add(antigravityEvent(runId, head + events.size() + 1, now, "turn/" + status, outcome));
+            events.add(antigravityEvent(runId, head + events.size() + 1, now, "run/end", outcome));
+            log.commit(writer, "antigravity:" + runId, head, events);
+            return true;
+        } finally {
+            log.release(writer);
+        }
+    }
+
+    private static SessionEvent antigravityEvent(String runId, long seq, long now, String type, Object payload) {
+        return new SessionEvent(1, UUID.randomUUID().toString(), seq, now, type, runId, runId, true,
+                JsonUtils.getJsonCodec().toJson(payload));
     }
 
     private List<ChatMessage> visibleHistory(SessionViews.Transcript transcript) {
@@ -571,6 +704,10 @@ public final class Backend {
         String permission = params.path("permission").asText("assist");
         boolean durable = params.path("durable").asBoolean(false) || "durable".equals(permission);
         var request = request(params, permission, true);
+        if (params.path("continuesAntigravity").asBoolean()) {
+            importAntigravityMessages(ConversationRuntime.openSession(request.workspace(), request.context()),
+                    request.context().getSessionId());
+        }
         if (durable) durableConversations.submit(request);
         else conversations.start(request);
         return true;
@@ -1015,7 +1152,9 @@ public final class Backend {
     }
 
     private static boolean hasAuxiliaryModel(JsonNode params) {
-        return !params.path("auxModel").asText("").isBlank() && !params.path("auxKey").asText("").isBlank();
+        return !params.path("auxModel").asText("").isBlank()
+                && (params.path("auxProvider").asText().equals(ChatGptPlanModel.PROVIDER)
+                        || !params.path("auxKey").asText("").isBlank());
     }
 
     private Model auxiliaryModel(JsonNode params) {
@@ -1023,7 +1162,12 @@ public final class Backend {
         auxNode.put("provider", params.path("auxProvider").asText("compatible"));
         auxNode.put("baseUrl", params.path("auxBaseUrl").asText(""));
         auxNode.put("model", required(params, "auxModel"));
-        auxNode.put("key", required(params, "auxKey"));
+        if (auxNode.path("provider").asText().equals(ChatGptPlanModel.PROVIDER)) {
+            auxNode.put("accountId", required(params, "auxAccountId"));
+            auxNode.put("contextWindow", params.path("auxContextWindow").asInt());
+        } else {
+            auxNode.put("key", required(params, "auxKey"));
+        }
         return model(auxNode, true);
     }
 
@@ -1048,6 +1192,14 @@ public final class Backend {
     }
 
     private Model model(JsonNode params, boolean reviewer) {
+        if (params.path("provider").asText().equals(ChatGptPlanModel.PROVIDER)) {
+            if (!params.path("serviceTier").asText("").isEmpty())
+                throw new IllegalArgumentException("ChatGPT 套餐模式使用默认速度。");
+            String account = identifier(params, "accountId");
+            String effort = reviewer ? "default" : params.path("effort").asText("default");
+            return new ChatGptPlanModel(required(params, "model"), account, params.path("contextWindow").asInt(),
+                    effort, () -> chatGptCredentials.access(account));
+        }
         String key = required(params, "key");
         var context = ModelCreationContext.builder().apiKey(key).stream(true);
         String effort = reviewer ? "default" : params.path("effort").asText("default");

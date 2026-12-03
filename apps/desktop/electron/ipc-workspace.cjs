@@ -1,3 +1,5 @@
+const { ANTIGRAVITY_MODEL_ID } = require('./antigravity.cjs');
+
 function registerIpcWorkspace({ handleMain, getWin, settings, call, publicSettings, activeRuns, changeProject, clipboard, migrateBookmarks, context, git, managedWorktrees, conversationModel, path, changeSettings, randomUUID, insertProject, app, maintenance, dialog, shell, automationScheduler, launchAutomationRun, label }) {
   handleMain('jh:state', () => publicSettings());
   handleMain('jh:memory', (_, projectId, operation, input = {}) => {
@@ -70,7 +72,15 @@ function registerIpcWorkspace({ handleMain, getWin, settings, call, publicSettin
   handleMain('jh:git-commit-message', async (_, projectId, modelId) => {
     const { status, unstaged, staged, hasChanges } = await gitReview(projectId);
     if (!hasChanges) throw new Error('当前没有可提交的 Git 改动。');
-    const { model } = conversationModel({ modelId });
+    let model;
+    try {
+      ({ model } = conversationModel({ modelId: modelId === ANTIGRAVITY_MODEL_ID ? '' : modelId }));
+    } catch (error) {
+      if (modelId === ANTIGRAVITY_MODEL_ID) {
+        throw new Error('生成提交说明需要常规模型。请先在模型设置中添加 API Key 或 ChatGPT 套餐模型。');
+      }
+      throw error;
+    }
     return call('generateCommitMessage', { ...model, status: status.split('\n').slice(1).join('\n').slice(0, 4000),
       diff: [staged, unstaged].filter(Boolean).join('\n').slice(0, 24000) });
   });

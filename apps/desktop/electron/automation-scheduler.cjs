@@ -1,3 +1,5 @@
+const { CHATGPT_PROVIDER } = require('./chatgpt-accounts.cjs');
+
 function createAutomationScheduler({ app, path, createAutomationStore, settings, changeSettings, changeSession,
   conversationModel, call, activeRuns, subagentLimit, backendReady }) {
   let automationStore;
@@ -57,6 +59,8 @@ async function launchAutomationRun(run) {
   activeRuns.add(run.runId);
   try {
     const { model, effort, fast } = conversationModel({});
+    if ([model.provider, model.auxProvider].includes(CHATGPT_PROVIDER))
+      throw new Error('自动化需要 API Key 模型。ChatGPT 套餐目前仅用于手动发起的任务。');
     await call('chat', {
       projectId: project.id,
       sessionId: session.id,

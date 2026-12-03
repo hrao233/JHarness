@@ -1,4 +1,6 @@
-function registerConversationIpc({ handleMain, call, context, settings, conversationModel, activeRuns, changeSession, taskSessions, attachments, projectParts, label, subagentLimit, allPresets }) {
+const { ANTIGRAVITY_MODEL_ID } = require('./antigravity.cjs');
+
+function registerConversationIpc({ handleMain, call, context, settings, conversationModel, activeRuns, changeSession, taskSessions, attachments, projectParts, label, subagentLimit, allPresets, antigravityChats }) {
   function resolvePreset(projectId, sessionId, requestedId) {
     const state = settings();
     const session = state.projects.find(item => item.id === projectId)?.sessions?.find(item => item.id === sessionId);
@@ -8,16 +10,26 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
     if (!found) return { presetId: '', presetName: '', presetInstructions: '' };
     return { presetId: found.id, presetName: found.name || '', presetInstructions: found.instructions || '' };
   }
+  handleMain('jh:antigravity-models', (_, projectId, sessionId, modelId) => {
+    const project = settings().projects.find(item => item.id === projectId);
+    const session = project?.sessions.find(item => item.id === sessionId);
+    if (!project || (sessionId && !session)) throw new Error('找不到此会话。');
+    const previewModelId = typeof modelId === 'string' ? modelId : '';
+    return antigravityChats.catalog(project.directory, session?.antigravitySessionId, previewModelId);
+  });
   handleMain('jh:chat', async (_, projectId, sessionId, message, runId, options = {}) => {
     const selected = context(projectId, sessionId);
-    const { model, effort, fast } = conversationModel(options);
+    const project = settings().projects.find(item => item.id === projectId);
+    const session = project.sessions.find(item => item.id === sessionId);
+    const delegated = options.modelId === ANTIGRAVITY_MODEL_ID;
+    const { model, effort, fast } = delegated ? {} : conversationModel(options);
     const permission = ['ask', 'assist', 'plan', 'full', 'durable', 'create'].includes(options.permission) ? options.permission : 'assist';
     const durable = options.durable === true || permission === 'durable';
     const preset = resolvePreset(projectId, sessionId, options.presetId);
     if (typeof message !== 'string' || !message.trim() || message.length > 16000) {
       throw new Error('请输入 16,000 字符以内的消息。');
     }
-    activeRuns.add(runId);
+    if (!delegated) activeRuns.add(runId);
     try {
       const requested = Array.isArray(options.parts) ? options.parts : [];
       if (requested.length > 8) throw new Error('每条消息最多附加 8 项。');
@@ -27,13 +39,21 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
         const item = attachment?.projectId === projectId ? attachment
           : skills.find(value => value.source === part.source && value.kind === part.kind && value.scope === part.scope);
         if (!item) throw new Error('附件已失效，请重新添加。');
-        if (item.image && model.provider === 'deepseek' && model.model !== 'deepseek-flash') {
+        if (item.image && model?.provider === 'deepseek' && model.model !== 'deepseek-flash') {
           throw new Error('当前 DeepSeek 官方模型不接受图片。请选择 DeepSeek Flash。');
         }
         return { label: label(item), text: item.text, image: item.image, mime: item.mime, kind: item.kind };
       });
+      if (delegated) {
+        const title = await antigravityChats.start({ selected, session, runId, message, parts,
+          modelId: typeof options.antigravityModelId === 'string' ? options.antigravityModelId : '',
+          thinkingLevel: typeof options.antigravityThinkingLevel === 'string' ? options.antigravityThinkingLevel : '' });
+        for (const part of requested) attachments.delete(part.id);
+        return title;
+      }
       const autoMemory = settings().projects.find(item => item.id === projectId).autoMemory === true;
       await call('chat', { ...selected, ...model, message, runId, parts, permission, durable, effort, autoMemory,
+        continuesAntigravity: Boolean(session.antigravitySessionId),
         presetName: preset.presetName, presetInstructions: preset.presetInstructions,
         subagentLimit: subagentLimit(settings(), settings().projects.find(item => item.id === projectId)),
         serviceTier: fast ? model.fastTier : '' });
@@ -46,7 +66,7 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
       for (const part of requested) attachments.delete(part.id);
       return title;
     } catch (error) {
-      activeRuns.delete(runId);
+      if (!delegated) activeRuns.delete(runId);
       throw error;
     }
   });
@@ -64,9 +84,15 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
     }
     return call('steer', { runId, message });
   });
+  const requireNativeModel = options => {
+    if (options?.modelId === ANTIGRAVITY_MODEL_ID) {
+      throw new Error('可续跑任务仅支持常规模型。请先在输入区切换回已配置的模型后再继续。');
+    }
+    return conversationModel(options);
+  };
   handleMain('jh:queue-task', async (_, projectId, sessionId, message, runId, options = {}) => {
     const selected = context(projectId, sessionId);
-    const { model, effort, fast } = conversationModel(options);
+    const { model, effort, fast } = requireNativeModel(options);
     if (typeof message !== 'string' || !message.trim() || message.length > 16000) {
       throw new Error('请输入 16,000 字符以内的消息。');
     }
@@ -95,7 +121,7 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
       || Object.values(answers).some(answer => typeof answer !== 'boolean')) {
       throw new Error('审批选择无效。');
     }
-    const { model, effort, fast } = conversationModel(options);
+    const { model, effort, fast } = requireNativeModel(options);
     const preset = resolvePreset(projectId, sessionId, options.presetId);
     const autoMemory = settings().projects.find(item => item.id === projectId).autoMemory === true;
     activeRuns.add(runId);
@@ -127,7 +153,7 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
       })) {
       throw new Error('请逐项确认工具操作的核对结果。');
     }
-    const { model, effort, fast } = conversationModel(options);
+    const { model, effort, fast } = requireNativeModel(options);
     const preset = resolvePreset(projectId, sessionId, options.presetId);
     const autoMemory = settings().projects.find(item => item.id === projectId).autoMemory === true;
     activeRuns.add(runId);
@@ -151,7 +177,7 @@ function registerConversationIpc({ handleMain, call, context, settings, conversa
     }
     return call('stopSubagent', { ...context(projectId, sessionId), runId: runId || '', subagentId });
   });
-  handleMain('jh:stop', (_, runId) => call('stop', { runId }));
+  handleMain('jh:stop', (_, runId) => antigravityChats?.stop(runId) || call('stop', { runId }));
   handleMain('jh:approve', (_, runId, approvalId, allow) =>
     call('approve', { runId, approvalId, allow: allow === true }));
   handleMain('jh:list-interrupted-approvals', async (_, projectId) => {

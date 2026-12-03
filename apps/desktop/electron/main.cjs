@@ -1,5 +1,5 @@
 const { smokeInterruptedApproval, smokeTaskCenter, smokeRecoverableTask, smokeDesktopConversation, smokeUpgrade } = require('./packaged-smoke.cjs');
-const { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, net, safeStorage, session, shell } = require('electron');
 const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
 const { randomUUID } = require('node:crypto');
@@ -10,6 +10,9 @@ const { importAttachment, projectParts: listSkillParts, label } = require('./con
 const { createManager } = require('./worktree-manager.cjs');
 const maintenance = require('./data-maintenance.cjs');
 const { createStore: createAutomationStore } = require('./automation-store.cjs');
+const { createChatGptOAuth, chatGptResponseProxy } = require('./chatgpt-oauth.cjs');
+const { CHATGPT_PROVIDER, chatGptEffortLevels, createChatGptAccounts, registerChatGptIpc } = require('./chatgpt-accounts.cjs');
+const { askAntigravityPermission, createAntigravityChats, registerAntigravityIpc } = require('./antigravity.cjs');
 const { readSettings, updateSettings, findProject, legacyProject, addProject,
   ensureDefaultWorkspace, insertProject, subagentLimit, appearance,
   allPresets, defaultPresetId, normalizePreset } = require(
@@ -30,6 +33,7 @@ let dataDirectory;
 let quitting = false;
 let bookmarkMigration;
 let worktreeManager;
+let closeAntigravity = () => {};
 
 const attachments = new Map();
 const userWorkspace = () => path.join(dataDirectory, 'workspaces');
@@ -59,6 +63,7 @@ function fastTier(profile) {
 }
 
 function effortLevels(profile) {
+  if (profile.provider === CHATGPT_PROVIDER) return chatGptEffortLevels(profile.model);
   if (profile.provider === 'deepseek') return deepseekEfforts;
   return profile.efforts || ['minimal', 'low', 'medium', 'high', 'xhigh'];
 }
@@ -67,6 +72,7 @@ function resolveEffort(profile, selected) {
   const levels = effortLevels(profile);
   if (levels.includes(selected)) return selected;
   if (selected && selected !== 'default') throw new Error('当前模型未配置此推理强度。');
+  if (profile.provider === CHATGPT_PROVIDER) return levels[0];
   return levels.includes('high') ? 'high' : levels[0];
 }
 
@@ -77,6 +83,9 @@ function settings() {
 function changeSettings(change) {
   return updateSettings(dataDirectory, change);
 }
+
+const chatGptAccounts = createChatGptAccounts({ settings, changeSettings, safeStorage,
+  oauth: createChatGptOAuth({ openExternal: url => shell.openExternal(url), fetcher: (url, options) => net.fetch(url, options) }) });
 
 function changeProject(id, change) {
   return changeSettings(state => {
@@ -97,17 +106,29 @@ function changeSession(projectId, sessionId, change) {
 const backendClient = require('./backend-client.cjs').createBackendClient({
   app, spawn, getWin: () => win, getBrowserPanes: () => browserPanes,
   observeAutomationEvent: message => observeAutomationEvent(message), activeRuns,
-  isQuitting: () => quitting, logger: () => console
+  isQuitting: () => quitting, logger: () => console,
+  chatGptAccess: async accountId => {
+    const proxy = await chatGptResponseProxy(url => session.defaultSession.resolveProxy(url));
+    return { access: await chatGptAccounts.accessToken(accountId), proxy };
+  }
 });
 function startBackend(directory) { backendClient.startBackend(directory); backend = backendClient.backend; backendLogFlushed = backendClient.flushed; }
 function call(method, params = {}) { return backendClient.call(method, params); }
 
 function publicSettings() {
   const state = settings();
-  const models = state.models.map(({ encryptedKey, ...model }) => ({
-    ...model, fastTier: fastTier(model), effortLevels: effortLevels(model), initialEffort: resolveEffort(model),
-    hasKey: Boolean(encryptedKey)
-  }));
+  const accounts = new Map(chatGptAccounts.list().map(account => [account.id, account]));
+  const models = state.models.map(({ encryptedKey, ...model }) => {
+    const account = accounts.get(model.accountId);
+    return {
+      ...model, fastTier: fastTier(model), effortLevels: effortLevels(model), initialEffort: resolveEffort(model),
+      hasKey: Boolean(encryptedKey),
+      ...(model.provider === CHATGPT_PROVIDER && {
+        accountLabel: account ? [account.email, '#' + account.ordinal].filter(Boolean).join(' · ') : '',
+        connected: account?.connected === true
+      })
+    };
+  });
   return { projects: state.projects, models, defaultModelId: state.defaultModelId, auxModelId: state.auxModelId || '',
     subagentLimit: subagentLimit(state), appearance: appearance(state),
     presets: allPresets(state), defaultPresetId: defaultPresetId(state) };
@@ -187,12 +208,16 @@ function conversationModel(options) {
   const state = settings();
   const profile = state.models.find(item => item.id === (options.modelId || state.defaultModelId));
   if (!profile) throw new Error('请先在设置中添加模型。');
-  const model = modelInput(profile);
+  const resolve = item => item.provider === CHATGPT_PROVIDER
+    ? { provider: CHATGPT_PROVIDER, accountId: item.accountId, model: item.model, contextWindow: item.contextWindow }
+    : modelInput(item);
+  const model = resolve(profile);
   if (state.auxModelId) {
     const aux = state.models.find(item => item.id === state.auxModelId);
     if (!aux) throw new Error('找不到辅助模型，请检查模型设置。');
-    const { provider, baseUrl, model: name, key } = modelInput(aux);
-    Object.assign(model, { auxProvider: provider, auxBaseUrl: baseUrl, auxModel: name, auxKey: key });
+    const { provider, baseUrl, model: name, key, accountId, contextWindow } = resolve(aux);
+    Object.assign(model, { auxProvider: provider, auxBaseUrl: baseUrl, auxModel: name, auxKey: key,
+      auxAccountId: accountId, auxContextWindow: contextWindow });
   }
   const effort = resolveEffort(model, options.effort);
   const fast = options.fast === true;
@@ -221,8 +246,20 @@ function register() {
   require('./ipc-workspace.cjs').registerIpcWorkspace(ipcContext);
   require('./ipc-project.cjs').registerIpcProject(ipcContext);
   require('./ipc-settings.cjs').registerIpcSettings(ipcContext);
+  registerChatGptIpc({ handleMain, chatGptAccounts, changeSettings, publicSettings, call });
+  const resolveProxy = url => session.defaultSession.resolveProxy(url);
+  const closeAntigravitySettings = registerAntigravityIpc({
+    handleMain, settings, dialog, getWin: () => win,
+    resolveProxy,
+    events: update => { if (win && !win.isDestroyed()) win.webContents.send('jh:antigravity-event', update); }
+  });
+  const antigravityChats = createAntigravityChats({ call, changeSession, resolveProxy,
+    emit: event => { if (win && !win.isDestroyed()) win.webContents.send('jh:event', event); },
+    askPermission: tool => askAntigravityPermission(dialog, () => win, tool)
+  });
+  closeAntigravity = () => { closeAntigravitySettings(); antigravityChats.close(); };
   require('./ipc-conversation.cjs').registerConversationIpc({ handleMain, call, context, settings,
-    conversationModel, activeRuns, changeSession, taskSessions, attachments, projectParts, label, subagentLimit, allPresets });
+    conversationModel, activeRuns, changeSession, taskSessions, attachments, projectParts, label, subagentLimit, allPresets, antigravityChats });
 }
 
 app.setName('JHarness');
@@ -310,6 +347,7 @@ else {
 
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
+  closeAntigravity();
   if (quitting || !backendClient.backend) return;
   event.preventDefault();
   quitting = true;

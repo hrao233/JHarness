@@ -69,6 +69,23 @@ contextBridge.exposeInMainWorld('jharness', {
   review: project => ipcRenderer.invoke('jh:git-review', project),
   generateCommitMessage: (project, modelId) => ipcRenderer.invoke('jh:git-commit-message', project, modelId),
   testModel: input => ipcRenderer.invoke('jh:test-model', input),
+  chatGptAccounts: () => ipcRenderer.invoke('jh:chatgpt-accounts'),
+  chatGptSignIn: id => ipcRenderer.invoke('jh:chatgpt-sign-in', id),
+  chatGptSignOut: id => ipcRenderer.invoke('jh:chatgpt-sign-out', id),
+  chatGptRemoveAccount: id => ipcRenderer.invoke('jh:chatgpt-remove-account', id),
+  chatGptModels: id => ipcRenderer.invoke('jh:chatgpt-models', id),
+  chatGptTestModel: (id, model) => ipcRenderer.invoke('jh:chatgpt-test-model', id, model),
+  chatGptSaveModel: (id, model, makeDefault) => ipcRenderer.invoke('jh:chatgpt-save-model', id, model, makeDefault),
+  antigravityOpen: projectId => ipcRenderer.invoke('jh:antigravity-open', projectId),
+  antigravityModels: (projectId, sessionId, modelId) => ipcRenderer.invoke('jh:antigravity-models', projectId, sessionId, modelId),
+  antigravitySignIn: id => ipcRenderer.invoke('jh:antigravity-sign-in', id),
+  antigravitySignOut: id => ipcRenderer.invoke('jh:antigravity-sign-out', id),
+  antigravityClose: id => ipcRenderer.invoke('jh:antigravity-close', id),
+  onAntigravityEvent: callback => {
+    const listener = (_, update) => callback(update);
+    ipcRenderer.on('jh:antigravity-event', listener);
+    return () => ipcRenderer.removeListener('jh:antigravity-event', listener);
+  },
   saveModel: input => ipcRenderer.invoke('jh:save-model', input),
   deleteModel: id => ipcRenderer.invoke('jh:delete-model', id),
   setDefaultModel: id => ipcRenderer.invoke('jh:set-default-model', id),

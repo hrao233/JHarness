@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { chinese } from './locale.js';
+import { chatGptUsageUrl, isAntigravity, isChatGptPlan } from './model-connection.js';
 import { findMention, rankMentions } from './composer-mentions.js';
 import { ArrowUp, Check, ChevronDown, ChevronRight, Compass, FileText, FolderOpen, Hand, History, Image, ListPlus, Paperclip, Plus,
   Sparkles, TriangleAlert, Puzzle, ShieldAlert, ShieldCheck, Square, X, Zap } from 'lucide-react';
@@ -15,13 +16,15 @@ export const effortLabels = { none: '关闭', minimal: '最低', low: '低', med
   high: '高', xhigh: '很高', max: '极高' };
 const englishEffortLabels = { none: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium',
   high: 'High', xhigh: 'Very high', max: 'Maximum' };
-export const effortLabel = (t, id) => t(effortLabels[id], englishEffortLabels[id]);
+export const effortLabel = (t, id) => id === 'default' ? t('默认', 'Default') : t(effortLabels[id], englishEffortLabels[id]);
 const partIcons = { file: FileText, folder: FolderOpen, image: Image, skill: FileText, plugin: Puzzle };
 
 export function Composer({ t = chinese, draft, setDraft, project, loading, sendBlocked, run, send, stop, parts, remove, attach,
     pasteImage, dropFiles, loadProjectFiles, loadMentionResources,
     availableParts, loadParts, addPart, permission, setPermission, durable, setDurable, models, modelId, model,
-    defaultModelId, effort, setEffort, fast, setFast, selectModel, settings, canSteer, queueTask, changingPermission,
+    sessionId, loadAntigravityModels, antigravityModelId, selectAntigravityModel,
+    antigravityThinkingLevel, selectAntigravityThinking, errorText = error => String(error?.message || error),
+    defaultModelId, effort, setEffort, fast, setFast, selectModel, settings, canSteer, queueTask, changingPermission, openExternal,
     sendKey = 'enter', busyBehavior = 'steer', presets = [], presetId = '', selectPreset, openPresetSettings }) {
   const [menu, setMenu] = useState(null);
   const [confirmFullAccess, setConfirmFullAccess] = useState(false);
@@ -35,6 +38,9 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
   const box = useRef(null);
   const inputRef = useRef(null);
   const permissionButton = useRef(null);
+  const [antigravityCatalog, setAntigravityCatalog] = useState(null);
+  const [antigravityLoading, setAntigravityLoading] = useState(false);
+  const catalogRequest = useRef(0);
   const menuId = useId();
   const projectId = project?.id;
   const choice = permissionOptions.find(option => option.id === permission) || permissionOptions.find(option => option.id === 'assist');
@@ -55,7 +61,7 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
     return [...custom, ...builtin];
   };
   const eligibleResources = searchOpen && resources ? resources.filter(item =>
-    item.kind === 'tool-plugin' || parts.length < 8) : [];
+    item.kind === 'tool-plugin' ? !isAntigravity(model) : parts.length < 8) : [];
   const resourceMatches = searchOpen && resources
     ? rankMentions(mention.query ? eligibleResources : browseOrder(eligibleResources), mention.query, { limit: Infinity })
     : [];
@@ -83,6 +89,7 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
       if (event.ctrlKey && event.shiftKey && event.code === 'KeyM' && !event.repeat
           && !document.querySelector('dialog:modal') && !run) {
         event.preventDefault();
+        if (isAntigravity(model)) { box.current?.querySelector('.model-button')?.click(); return; }
         setMenu(current => current === 'reasoning' || current === 'models' ? null : 'reasoning');
       }
     }
@@ -92,12 +99,18 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
       document.removeEventListener('pointerdown', dismiss);
       document.removeEventListener('keydown', keydown);
     };
-  }, [menu, run]);
+  }, [menu, run, modelId]);
 
   useEffect(() => {
     setMenu(null);
     setMention(null);
   }, [projectId, run, loading]);
+
+  useEffect(() => {
+    ++catalogRequest.current;
+    setAntigravityCatalog(null);
+    setAntigravityLoading(false);
+  }, [projectId, sessionId, modelId]);
 
   useEffect(() => {
     if (!searchFiles || !loadProjectFiles || fileCache.projectId === projectId) return;
@@ -188,6 +201,39 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
     setMenu(menu === next ? null : next);
     if (next === 'add' && menu !== 'add') void loadParts();
   }
+
+  async function refreshAntigravityCatalog(id, keepModels = false) {
+    if (!loadAntigravityModels) return;
+    const request = ++catalogRequest.current;
+    setAntigravityLoading(true);
+    if (!keepModels) setAntigravityCatalog(null);
+    else setAntigravityCatalog(previous => previous?.models ? { ...previous, error: '', modelUnavailable: false } : null);
+    try {
+      const catalog = await loadAntigravityModels(id);
+      if (request === catalogRequest.current) setAntigravityCatalog(catalog);
+    } catch (error) {
+      if (request === catalogRequest.current) setAntigravityCatalog({ error: errorText(error) });
+    } finally {
+      if (request === catalogRequest.current) setAntigravityLoading(false);
+    }
+  }
+
+  function chooseAntigravityModel(id) {
+    if (id === antigravityModelId) return;
+    selectAntigravityModel(id);
+    void refreshAntigravityCatalog(id, true);
+  }
+
+  const antigravityLevels = antigravityCatalog?.thinkingLevels || [];
+  const antigravityLevelLabel = level => effortLabels[level.id] ? effortLabel(t, level.id) : level.name;
+  const selectedAntigravityLevel = antigravityLevels.find(level => level.id === antigravityThinkingLevel)
+    || { id: antigravityThinkingLevel, name: antigravityThinkingLevel };
+  const currentAntigravityLevel = antigravityLevels.find(level => level.id === antigravityCatalog?.thinkingLevel);
+  const defaultAntigravityModel = antigravityCatalog?.models?.find(value =>
+    value.id === (antigravityCatalog.defaultModelId || antigravityCatalog.modelId));
+  const unavailableThinkingLevel = !!antigravityThinkingLevel
+    && !antigravityLoading
+    && !antigravityLevels.some(level => level.id === antigravityThinkingLevel);
 
   function chooseFile(kind) {
     setMenu(null);
@@ -375,7 +421,7 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
             })}
           </div>}
         </div>
-        <div className="menu-anchor">
+        {!isAntigravity(model) && <div className="menu-anchor">
           <button type="button" ref={permissionButton} className="compose-button permission-button" disabled={!!run && changingPermission}
             aria-expanded={menu === 'permission'} onClick={() => toggle('permission')}>
             <choice.Icon size={17}/>{t(...choice.label)}
@@ -389,7 +435,7 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
                 {id === permission && <Check size={18}/>}
               </button>)}
           </div>}
-        </div>
+        </div>}
         {!!presets.length && selectPreset && <div className="menu-anchor">
           <button type="button" className="compose-button preset-button"
             title={t('切换预设模式', 'Switch preset')} aria-expanded={menu === 'presets'}
@@ -421,7 +467,7 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
         </button>}
       </div>
       <div className="action-group">
-        {!!model && <div className="menu-anchor">
+        {!!model && !isAntigravity(model) && <div className="menu-anchor">
           <button type="button" className="compose-button icon-button speed-button"
             title={fast ? t('快速模式已开启', "Fast mode is on") : t('设置生成速度', "Set generation speed")} aria-label={t('设置生成速度', "Set generation speed")}
             aria-expanded={menu === 'speed'} aria-pressed={fast} disabled={!!run} onClick={() => toggle('speed')}>
@@ -443,18 +489,64 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
         </div>}
         <div className="menu-anchor">
           <button type="button" className="compose-button model-button" title={t('选择推理强度（Ctrl+Shift+M）', "Choose reasoning level (Ctrl+Shift+M)")}
-            disabled={!!run} aria-expanded={menu === 'reasoning' || menu === 'models'}
+            disabled={!!run} aria-expanded={['reasoning', 'models', 'antigravity-models'].includes(menu)}
             onClick={() => {
               if (menu === 'models') setMenu(null);
+              else if (isAntigravity(model)) {
+                toggle('antigravity-models');
+                if (menu !== 'antigravity-models') void refreshAntigravityCatalog(antigravityModelId);
+              }
               else toggle(model ? 'reasoning' : 'models');
             }}>
-            <span className="model-name">{model?.model || t('选择模型', "Choose model")}</span>
+            <span className="model-name">{model?.label || model?.model || t('选择模型', "Choose model")}</span>
+            {isChatGptPlan(model) && <span className="effort-label">{t('ChatGPT 套餐', 'ChatGPT plan')}</span>}
+            {isAntigravity(model) && antigravityThinkingLevel && <span className="effort-label">
+              {antigravityLevelLabel(selectedAntigravityLevel)}</span>}
             {!!levels.length && <span className="effort-label">{effortLabel(t, levels[tick])}</span>}<ChevronDown size={14}/>
           </button>
+          {menu === 'antigravity-models' && <div className="popover model-menu right-menu" aria-label="Google Antigravity">
+            <button type="button" className="model-picker-link" onClick={() => setMenu('models')}>
+              {t('选择其他模型或 Agent', 'Choose another model or agent')}<ChevronRight size={15}/>
+            </button>
+            {antigravityCatalog?.models && !antigravityLoading && antigravityCatalog.modelUnavailable &&
+              <div className="menu-empty" role="status">{t('先前选择的模型不可用，请重新选择模型。', 'The previously selected model is unavailable. Choose another model.')}</div>}
+            {antigravityCatalog?.models && antigravityLoading &&
+              <div className="menu-empty" role="status">{t('正在加载该模型的推理档位…', 'Loading reasoning levels for this model…')}</div>}
+            {antigravityCatalog?.models && !antigravityLoading && !antigravityCatalog.modelUnavailable
+              && (antigravityLevels.length > 0 || antigravityThinkingLevel) &&
+              <label className="antigravity-effort">
+                {t('推理强度', 'Reasoning level')}
+                <select value={antigravityThinkingLevel} onChange={event => selectAntigravityThinking(event.target.value)}>
+                  <option value="">{t('使用当前档位', 'Use current level')}
+                    {currentAntigravityLevel && ' · ' + antigravityLevelLabel(currentAntigravityLevel)}</option>
+                  {unavailableThinkingLevel && <option value={antigravityThinkingLevel} disabled>
+                    {t('先前选择的档位不可用', 'Previous level is unavailable')}</option>}
+                  {antigravityLevels.map(level => <option key={level.id} value={level.id}>{antigravityLevelLabel(level)}</option>)}
+                </select>
+              </label>}
+            {antigravityCatalog?.models && !antigravityLoading && !antigravityCatalog.modelUnavailable
+              && !antigravityLevels.length && !antigravityThinkingLevel &&
+              <div className="menu-empty">{t('推理强度由 Antigravity 决定。', 'Antigravity sets the reasoning level.')}</div>}
+            <button type="button" className="menu-row" aria-pressed={!antigravityModelId}
+              onClick={() => chooseAntigravityModel('')}>
+              <span className="menu-copy">{t('Antigravity 当前模型', 'Current Antigravity model')}
+                <small>{defaultAntigravityModel?.name}</small></span>
+              {!antigravityModelId && <Check size={17}/>}
+            </button>
+            {antigravityCatalog?.models?.map(value => <button type="button" className="menu-row" key={value.id}
+              aria-pressed={antigravityModelId === value.id}
+              onClick={() => chooseAntigravityModel(value.id)}>
+              <span className="menu-copy">{value.name}</span>{antigravityModelId === value.id && <Check size={17}/>}
+            </button>)}
+            {antigravityCatalog?.error && <div className="menu-empty" role="status">{antigravityCatalog.error}</div>}
+            {!antigravityCatalog && antigravityLoading && loadAntigravityModels && <div className="menu-empty" role="status">
+              {t('正在加载 Antigravity 模型和推理档位…', 'Loading Antigravity models and reasoning levels…')}
+            </div>}
+          </div>}
           {menu === 'reasoning' && <div className="popover reasoning-menu right-menu" aria-label={t('选择推理强度', "Choose reasoning level")}>
             {!!levels.length && <div className="reasoning-head"><strong>{effortLabel(t, levels[tick])}</strong></div>}
             <button type="button" className="model-picker-link" onClick={() => setMenu('models')}>
-              {model?.model || t('选择模型', "Choose model")}<ChevronRight size={15}/>
+              {model?.label || model?.model || t('选择模型', "Choose model")}<ChevronRight size={15}/>
             </button>
             {levels.length > 1 ? <div className="reasoning-slider">
               <input type="range" min="0" max={levels.length - 1} step="1" value={tick}
@@ -462,23 +554,32 @@ export function Composer({ t = chinese, draft, setDraft, project, loading, sendB
                 style={{ '--progress': (tick * 100 / (levels.length - 1)) + '%' }}
                 onChange={event => setEffort(levels[Number(event.target.value)])}/>
               <div className="slider-labels"><span>{effortLabel(t, levels[0])}</span><span>{effortLabel(t, levels.at(-1))}</span></div>
-            </div> : !levels.length && <p className="menu-empty">{t('此模型配置未启用推理档位。', "Reasoning levels are disabled for this model.")}</p>}
+            </div> : !levels.length && <p className="menu-empty">{isChatGptPlan(model)
+              ? t('使用服务端默认推理强度。', 'Uses the provider’s default reasoning effort.')
+              : t('此模型配置未启用推理档位。', 'Reasoning levels are disabled for this model.')}</p>}
           </div>}
           {menu === 'models' && <div className="popover model-menu right-menu" aria-label={t('选择模型', "Choose model")}>
             <div className="menu-label">{t('选择模型', "Choose model")}</div>
-            {!!models.length && <button type="button" className="menu-row" aria-pressed={!modelId}
+            {models.some(value => value.id === defaultModelId) && <button type="button" className="menu-row" aria-pressed={!modelId}
               onClick={() => { selectModel(''); setMenu('reasoning'); }}>
               <span className="menu-copy">{t('默认', "Default")}<small>{models.find(value => value.id === defaultModelId)?.model}</small></span>
               {!modelId && <Check size={17}/>}
             </button>}
             {models.map(value => <button type="button" className="menu-row" key={value.id} aria-pressed={modelId === value.id}
-              onClick={() => { selectModel(value.id); setMenu('reasoning'); }}>
-              <span className="menu-copy">{value.model}<small>{value.provider === 'deepseek' ? t('DeepSeek 官方', "DeepSeek official") : value.baseUrl}</small></span>
+              onClick={() => { selectModel(value.id); setMenu(isAntigravity(value) ? null : 'reasoning'); }}>
+              <span className="menu-copy">{value.label || value.model}<small>{isChatGptPlan(value)
+                ? [t('ChatGPT 套餐', 'ChatGPT plan'), value.accountLabel].filter(Boolean).join(' · ')
+                : isAntigravity(value) ? t('官方 Agent · 使用 Google 账号', 'Official agent · Google account')
+                  : value.provider === 'deepseek' ? t('DeepSeek 官方', "DeepSeek official") : value.baseUrl}</small></span>
               {modelId === value.id && <Check size={17}/>}
             </button>)}
             <button type="button" className="menu-row" onClick={() => { setMenu(null); settings(); }}><Plus size={17}/>{t('管理模型', "Manage models")}</button>
           </div>}
         </div>
+        {isChatGptPlan(model) && <button type="button" className="compose-button"
+          title={t('查询 ChatGPT 套餐用量', 'View ChatGPT plan usage')} onClick={() => openExternal?.(chatGptUsageUrl)}>
+          {t('用量查询', 'View usage')}
+        </button>}
         {run ? <>
           {canSteer && draft.trim() && <>
             {queueTask && <button type="button" className="compose-button icon-button queue-task-button"
